@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use skx_adapters::KNOWN_TARGET_IDS;
 use skx_adapters::engine::{
-    SyncOptions, SyncReport, global_records, reaches_no_agent, remove_artifacts, sync_skills,
+    ConflictKind, SyncOptions, SyncReport, global_records, reaches_no_agent, release_shared,
+    remove_artifacts, sync_skills,
 };
 use skx_core::{
     CompileCtx, Contents, DriftStatus, LinkStrategy, Manifest, ManifestEntry, Scope, Skill,
@@ -363,14 +364,29 @@ fn finish_sync(report: &SyncReport, unreadable: usize, command: &str) -> Result<
     for (skill, file) in &report.adopted {
         println!("  adopted {} into the cache for {skill}", file.display());
     }
+    for (skill, path) in &report.removed {
+        println!(
+            "  removed {} — {skill} no longer produces it",
+            path.display()
+        );
+    }
+    for (skill, path) in &report.left_shared {
+        println!(
+            "  left {} — {skill}'s global copy, which other workspaces may use",
+            path.display()
+        );
+    }
     for problem in report.unsupported.iter().chain(&report.failures) {
         eprintln!("  [{}] {}", problem.target, problem.message);
     }
     for conflict in &report.conflicts {
-        let why = if conflict.was_ours {
-            "edited since skx wrote it"
-        } else {
-            "not written by skx"
+        let why = match conflict.kind {
+            ConflictKind::Edited => "edited since skx wrote it",
+            ConflictKind::Foreign => "not written by skx",
+            ConflictKind::EditedButUnwanted => {
+                "edited since skx wrote it, so the agent still reads it though the skill \
+                 no longer targets it"
+            }
         };
         eprintln!(
             "  [{} / {}] kept {} — {why}",
@@ -380,7 +396,9 @@ fn finish_sync(report: &SyncReport, unreadable: usize, command: &str) -> Result<
         );
     }
     if !report.conflicts.is_empty() {
-        eprintln!("To replace a kept file with skx's version: `skx {command} <name> --force`.");
+        eprintln!(
+            "To discard a kept file in favour of skx's result: `skx {command} <name> --force`."
+        );
     }
 
     let undone = report.conflicts.len() + report.failures.len() + unreadable;
@@ -420,6 +438,7 @@ pub fn sync(root: &Path, home: &Path, names: &[String], force: bool) -> Result<(
         root,
         home,
         export_to: None,
+        installed: &manifest.skills,
         force,
     };
     let report = sync_skills(&skills, &mut state, &options, |_, _| true);
@@ -463,6 +482,7 @@ pub fn export(root: &Path, home: &Path, out: &Path, names: &[String], force: boo
         root,
         home,
         export_to: Some(&target_root),
+        installed: &manifest.skills,
         force,
     };
     let report = sync_skills(&skills, &mut state, &options, |_, _| true);
@@ -533,6 +553,20 @@ pub fn remove(root: &Path, home: &Path, name: &str, global: bool, force: bool) -
         }
     }
 
+    let remaining: Vec<ManifestEntry> = manifest
+        .skills
+        .iter()
+        .filter(|other| other.name != name)
+        .cloned()
+        .collect();
+    let options = SyncOptions {
+        root,
+        home,
+        export_to: None,
+        installed: &remaining,
+        force,
+    };
+    let records = release_shared(records, &mut state, &options);
     let report = remove_artifacts(records, force);
     for kept in &report.kept {
         println!(
@@ -629,8 +663,13 @@ pub fn audit(root: &Path, home: &Path) -> Result<()> {
         let key = (record.path.clone(), record.sub_key.clone());
         if !seen.contains(&key) {
             issues += 1;
+            let why = if manifest.get(&record.skill).is_some() {
+                "no longer produced by this skill; `skx sync` removes it"
+            } else {
+                "orphaned record (not produced by any installed skill)"
+            };
             println!(
-                "[{} / {}] {} — orphaned record (not produced by any installed skill)",
+                "[{} / {}] {} — {why}",
                 record.skill,
                 record.target,
                 record.path.display()

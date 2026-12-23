@@ -840,3 +840,147 @@ fn misspelt_agents_are_caught() {
     assert!(output.status.success());
     assert!(stderr(&output).contains("unknown target \"claude-code\""));
 }
+
+const NAME: &str = "rust-systems-expert";
+const COPILOT: &str = ".github/copilot-instructions.md";
+
+#[test]
+fn turning_a_target_off_removes_it_from_the_agent() {
+    let env = setup();
+    env.write(COPILOT, "my own notes\n");
+    env.add(&[]);
+    env.ok(&["sync"]);
+
+    env.add(&["--agent", "claude_code"]);
+    let audit = env.ok(&["audit"]);
+    assert!(audit.contains("`skx sync` removes it"), "{audit}");
+    let text = env.ok(&["sync"]);
+
+    assert!(text.contains("removed"), "{text}");
+    assert!(!env.workspace.join(CURSOR_RULE).exists());
+    assert!(
+        env.workspace
+            .join(".agents/skills")
+            .join(NAME)
+            .symlink_metadata()
+            .is_err()
+    );
+    assert_eq!(env.read(COPILOT).trim(), "my own notes");
+    assert_eq!(
+        env.read(&format!("{CACHED}/SKILL.md"))
+            .matches("zero-cost")
+            .count(),
+        1
+    );
+    assert!(env.workspace.join(LINKED).join("SKILL.md").exists());
+    assert!(env.ok(&["audit"]).contains("Everything in sync"));
+}
+
+#[test]
+fn a_disabled_target_that_was_edited_stays_visible_until_forced() {
+    let env = setup();
+    env.add(&[]);
+    env.ok(&["sync"]);
+    env.write(CURSOR_RULE, "my edit");
+    env.add(&["--agent", "claude_code"]);
+
+    // Every time, not just the first: the agent is still reading it.
+    for _ in 0..2 {
+        let output = env.skx(&["sync"]);
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains("still reads it"));
+        assert_eq!(env.read(CURSOR_RULE), "my edit");
+    }
+    env.ok(&["sync", NAME, "--force"]);
+    assert!(!env.workspace.join(CURSOR_RULE).exists());
+}
+
+#[test]
+fn changing_scope_moves_a_skill_without_breaking_other_workspaces() {
+    let env = setup();
+    env.add(&[]);
+    env.ok(&["sync"]);
+    env.add(&["--global"]);
+    env.skx(&["sync"]);
+    assert!(env.workspace.join(LINKED).symlink_metadata().is_err());
+    assert!(env.home.join(LINKED).join("SKILL.md").exists());
+
+    env.add(&[]);
+    let text = env.ok(&["sync"]);
+    assert!(text.contains("other workspaces"), "{text}");
+    assert!(env.home.join(LINKED).join("SKILL.md").exists());
+    assert!(env.workspace.join(LINKED).join("SKILL.md").exists());
+    assert!(env.ok(&["audit"]).contains("Everything in sync"));
+}
+
+#[test]
+fn an_mcp_server_outlives_one_of_the_skills_that_share_it() {
+    let env = setup();
+    let skill = |name: &str, mcp: &str| {
+        let text = format!("---\nname: {name}\ndescription: d\n{mcp}---\nbody\n");
+        std::fs::write(env.skill_src.join("SKILL.md"), text).unwrap();
+        env.add(&["--agent", "claude_code"]);
+    };
+    let server = "mcp_dependencies:\n  - name: shared\n    command: serve\n";
+    for name in ["aaa", "bbb", "ccc"] {
+        skill(name, server);
+    }
+    env.ok(&["sync"]);
+
+    // Dropped by one skill, synced on its own.
+    skill("ccc", "");
+    env.ok(&["sync", "ccc"]);
+    assert!(env.read(".vscode/mcp.json").contains("serve"));
+    // Another is uninstalled.
+    env.ok(&["remove", "bbb"]);
+    assert!(env.read(".vscode/mcp.json").contains("serve"));
+    assert!(env.ok(&["audit"]).contains("Everything in sync"));
+    // Nobody is left to want it.
+    env.ok(&["remove", "aaa"]);
+    assert!(!env.read(".vscode/mcp.json").contains("serve"));
+}
+
+#[test]
+fn an_export_drops_a_disabled_target_but_not_another_export() {
+    let env = setup();
+    env.add(&[]);
+    env.ok(&["export", "--out", "bundle"]);
+    env.ok(&["export", "--out", "bundle/nested"]);
+    env.add(&["--agent", "claude_code"]);
+    env.ok(&["export", "--out", "bundle"]);
+    assert!(!env.workspace.join("bundle").join(CURSOR_RULE).exists());
+    assert!(
+        env.workspace
+            .join("bundle/nested")
+            .join(CURSOR_RULE)
+            .exists()
+    );
+}
+
+/// Agents' directories are sometimes links to one another, or to the cache.
+#[cfg(unix)]
+#[test]
+fn turning_a_target_off_is_safe_when_directories_are_linked() {
+    use std::os::unix::fs::symlink;
+    for (link, points_to) in [
+        (".claude/skills", "../.agents/skills"),
+        (".claude/skills", "../.skx/skills"),
+    ] {
+        let env = setup();
+        std::fs::create_dir_all(env.workspace.join(".claude")).unwrap();
+        std::fs::create_dir_all(env.workspace.join(".claude").join(points_to)).unwrap();
+        symlink(points_to, env.workspace.join(link)).unwrap();
+        env.add(&["--agent", "claude_code,antigravity"]);
+        env.ok(&["sync"]);
+
+        env.add(&["--agent", "antigravity"]);
+        env.ok(&["sync", "--force"]);
+
+        assert!(
+            env.read(&format!("{CACHED}/SKILL.md"))
+                .contains("zero-cost")
+        );
+        let enabled = format!(".agents/skills/{NAME}/SKILL.md");
+        assert!(env.read(&enabled).contains("zero-cost"), "{points_to}");
+    }
+}

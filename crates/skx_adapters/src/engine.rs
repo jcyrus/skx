@@ -11,6 +11,7 @@
 //! - One bad file never stops the run. Failures are collected, so the state
 //!   always covers everything that did reach disk.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use skx_core::{
@@ -37,26 +38,58 @@ pub struct SyncOptions<'a> {
     /// Write standalone files under this directory instead of linking into
     /// the live workspace. This is what `skx export` does.
     pub export_to: Option<&'a Path>,
+    /// Every skill in the manifest, including ones not being synced. A
+    /// file one skill gives up may still be wanted by another.
+    pub installed: &'a [ManifestEntry],
     /// Overwrite user content rather than reporting it as a conflict.
     pub force: bool,
+}
+
+impl SyncOptions<'_> {
+    fn cache_of(&self, entry: &ManifestEntry) -> PathBuf {
+        skx_core::skill_dir(entry.scope, self.root, self.home, &entry.name)
+    }
+
+    fn context<'c>(&'c self, entry: &ManifestEntry, cache: &'c Path) -> CompileCtx<'c> {
+        CompileCtx {
+            root: self.export_to.unwrap_or(self.root),
+            home: self.home,
+            // A portable bundle has no notion of "global".
+            scope: match self.export_to {
+                Some(_) => Scope::Local,
+                None => entry.scope,
+            },
+            cache,
+        }
+    }
+}
+
+/// Why a destination was left alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// skx wrote it, and it was edited since.
+    Edited,
+    /// skx has no record of writing it.
+    Foreign,
+    /// The skill no longer targets this agent, but the file was edited, so
+    /// it is still there and the agent still reads it.
+    EditedButUnwanted,
 }
 
 /// A destination left alone because writing it would destroy user content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
     pub skill: String,
-    pub target: &'static str,
+    pub target: String,
     pub path: PathBuf,
-    /// `true` if skx wrote this and it was edited since; `false` if skx has
-    /// no record of it at all.
-    pub was_ours: bool,
+    pub kind: ConflictKind,
 }
 
 /// Something that didn't happen, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     pub skill: String,
-    pub target: &'static str,
+    pub target: String,
     pub message: String,
 }
 
@@ -67,6 +100,12 @@ pub struct SyncReport {
     /// `(skill, relative path)` of files moved into the cache. skx moved
     /// files nobody asked it to move, so callers must say so.
     pub adopted: Vec<(String, PathBuf)>,
+    /// `(skill, path)` of artifacts deleted because the skill no longer
+    /// produces them: a target was turned off, or its scope changed.
+    pub removed: Vec<(String, PathBuf)>,
+    /// `(skill, path)` of global artifacts this workspace stopped using.
+    /// Other workspaces may still need them, so they were left in place.
+    pub left_shared: Vec<(String, PathBuf)>,
     pub conflicts: Vec<Conflict>,
     /// Targets that can't represent the skill, e.g. Copilot at global
     /// scope. Expected, so it doesn't make the run a failure.
@@ -81,8 +120,8 @@ impl SyncReport {
     }
 }
 
-/// Compiles `skills` through every adapter and writes the results, updating
-/// `state` to match. The caller saves `state`, and should do so whatever the
+/// Compiles `skills` through every adapter and writes the results, removes
+/// what they no longer produce, and updates `state` to match. The caller saves `state`, and should do so whatever the
 /// report says.
 ///
 /// `on_skill` is called with each skill's name and position before it is
@@ -96,21 +135,17 @@ pub fn sync_skills(
     let adapters = default_adapters();
     let mut report = SyncReport::default();
 
+    // Before writing, not after: where one agent's directory is a link to
+    // another's, both targets share a path, and removing the disabled one
+    // last would take the enabled one with it.
+    prune(skills, state, options, &mut report);
+
     for (index, (entry, skill)) in skills.iter().enumerate() {
         if !on_skill(&entry.name, index) {
             break;
         }
-        let cache = skx_core::skill_dir(entry.scope, options.root, options.home, &entry.name);
-        let ctx = CompileCtx {
-            root: options.export_to.unwrap_or(options.root),
-            home: options.home,
-            // A portable bundle has no notion of "global".
-            scope: match options.export_to {
-                Some(_) => Scope::Local,
-                None => entry.scope,
-            },
-            cache: &cache,
-        };
+        let cache = options.cache_of(entry);
+        let ctx = options.context(entry, &cache);
         for adapter in &adapters {
             sync_target(
                 adapter.as_ref(),
@@ -126,6 +161,182 @@ pub fn sync_skills(
     report
 }
 
+/// Identifies an artifact the way state does.
+type Key = (PathBuf, Option<String>);
+
+/// What a set of skills wants on disk right now.
+#[derive(Default)]
+struct Claims {
+    owners: HashMap<Key, Vec<String>>,
+    /// `(skill, target)` pairs that failed to compile. What they want is
+    /// unknown, which is no reason to delete what they have.
+    unknown: HashSet<(String, String)>,
+}
+
+impl Claims {
+    fn add(&mut self, entry: &ManifestEntry, skill: &Skill, options: &SyncOptions) {
+        let cache = options.cache_of(entry);
+        let ctx = options.context(entry, &cache);
+        for adapter in default_adapters() {
+            match adapter.compile(skill, &ctx) {
+                Ok(output) => {
+                    for artifact in &output.artifacts {
+                        let (_, sub_key) = artifact_kind_and_sub_key(artifact);
+                        self.owners
+                            .entry((artifact.path().to_path_buf(), sub_key))
+                            .or_default()
+                            .push(entry.name.clone());
+                    }
+                }
+                Err(AdapterError::Unsupported { .. }) => {}
+                Err(_) => {
+                    self.unknown
+                        .insert((entry.name.clone(), adapter.target_name().to_string()));
+                }
+            }
+        }
+    }
+
+    /// Whether `record` is still wanted, handing it to another skill if the
+    /// one that wrote it has let go.
+    fn keep(&self, record: &mut ArtifactRecord) -> bool {
+        let key = (record.path.clone(), record.sub_key.clone());
+        match self.owners.get(&key) {
+            Some(owners) => {
+                if !owners.contains(&record.skill) {
+                    record.skill.clone_from(&owners[0]);
+                }
+                true
+            }
+            None => self
+                .unknown
+                .contains(&(record.skill.clone(), record.target.clone())),
+        }
+    }
+}
+
+/// Removes artifacts recorded for `skills` that they no longer produce.
+fn prune(
+    skills: &[(ManifestEntry, Skill)],
+    state: &mut StateFile,
+    options: &SyncOptions,
+    report: &mut SyncReport,
+) {
+    let mut claims = Claims::default();
+    for (entry, skill) in skills {
+        claims.add(entry, skill, options);
+    }
+    for entry in options.installed {
+        if !skills.iter().any(|(synced, _)| synced.name == entry.name)
+            && let Ok(skill) = skx_core::load_skill(&options.cache_of(entry).join("SKILL.md"))
+        {
+            claims.add(entry, &skill, options);
+        }
+    }
+
+    let mut kept = Vec::with_capacity(state.artifacts.len());
+    for mut record in std::mem::take(&mut state.artifacts) {
+        let Some((entry, _)) = skills.iter().find(|(entry, _)| entry.name == record.skill) else {
+            kept.push(record);
+            continue;
+        };
+        if options
+            .export_to
+            .is_some_and(|out| !is_exported_to(&record.path, out))
+            || claims.keep(&mut record)
+        {
+            kept.push(record);
+            continue;
+        }
+        let named = (record.skill.clone(), record.path.clone());
+        if is_inside(&record.path, &options.cache_of(entry)) {
+            // Reached through a linked directory, this is the cached skill
+            // itself. Stop tracking it; deleting it would destroy the skill.
+            continue;
+        }
+        if options.export_to.is_none()
+            && entry.scope == Scope::Local
+            && !record.path.starts_with(options.root)
+        {
+            if record.path.symlink_metadata().is_ok() {
+                report.left_shared.push(named);
+            }
+            continue;
+        }
+        match remove_one(&record, options.force) {
+            Ok(Removal::Removed) => report.removed.push(named),
+            Ok(Removal::AlreadyGone) => {}
+            Ok(Removal::Kept) => {
+                report.conflicts.push(Conflict {
+                    skill: record.skill.clone(),
+                    target: record.target.clone(),
+                    path: record.path.clone(),
+                    kind: ConflictKind::EditedButUnwanted,
+                });
+                kept.push(record);
+            }
+            Err(e) => {
+                report.failures.push(Problem {
+                    skill: record.skill.clone(),
+                    target: record.target.clone(),
+                    message: e.to_string(),
+                });
+                kept.push(record);
+            }
+        }
+    }
+    state.artifacts = kept;
+}
+
+/// Whether `path` was exported to `out` itself, rather than to another
+/// export directory nested beneath it. Everything skx exports sits under a
+/// dot-directory (`.claude/`, `.cursor/`) at the top of the bundle.
+fn is_exported_to(path: &Path, out: &Path) -> bool {
+    path.strip_prefix(out).is_ok_and(|relative| {
+        relative
+            .components()
+            .next()
+            .is_some_and(|top| top.as_os_str().to_string_lossy().starts_with('.'))
+    })
+}
+
+/// Whether `path` really lives in `dir`, following links in its parents but
+/// not `path` itself: a link *to* the cache is ours to delete.
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    match (parent.canonicalize(), dir.canonicalize()) {
+        (Ok(parent), Ok(dir)) => parent.join(name).starts_with(dir),
+        _ => false,
+    }
+}
+
+/// Splits off the records another installed skill still wants, such as an
+/// MCP server two skills depend on, handing those over in `state`. Returns
+/// the rest, which are safe to delete.
+pub fn release_shared(
+    records: Vec<ArtifactRecord>,
+    state: &mut StateFile,
+    options: &SyncOptions,
+) -> Vec<ArtifactRecord> {
+    let mut claims = Claims::default();
+    for entry in options.installed {
+        if let Ok(skill) = skx_core::load_skill(&options.cache_of(entry).join("SKILL.md")) {
+            claims.add(entry, &skill, options);
+        }
+    }
+    let mut unclaimed = Vec::new();
+    for mut record in records {
+        if claims.keep(&mut record) {
+            state.upsert(record);
+        } else {
+            unclaimed.push(record);
+        }
+    }
+    unclaimed
+}
+
 fn sync_target(
     adapter: &dyn SkillAdapter,
     entry: &ManifestEntry,
@@ -138,7 +349,7 @@ fn sync_target(
     let target = adapter.target_name();
     let problem = |message: String| Problem {
         skill: entry.name.clone(),
-        target,
+        target: target.to_string(),
         message,
     };
 
@@ -186,11 +397,11 @@ fn sync_target(
                     .adopted
                     .extend(write.adopted.into_iter().map(|p| (entry.name.clone(), p)));
             }
-            Ok(Written::Blocked { was_ours }) => report.conflicts.push(Conflict {
+            Ok(Written::Blocked(kind)) => report.conflicts.push(Conflict {
                 skill: entry.name.clone(),
-                target,
+                target: target.to_string(),
                 path: artifact.path().to_path_buf(),
-                was_ours,
+                kind,
             }),
             Err(e) => report.failures.push(problem(e.to_string())),
         }
@@ -199,7 +410,7 @@ fn sync_target(
 
 enum Written {
     Done(skx_core::WriteResult),
-    Blocked { was_ours: bool },
+    Blocked(ConflictKind),
 }
 
 fn write_artifact(
@@ -226,8 +437,8 @@ fn write_artifact(
                 skx_core::remove_owned_dir(path)?;
             }
         }
-        Preflight::Modified if !force => return Ok(Written::Blocked { was_ours: true }),
-        Preflight::Foreign if !force => return Ok(Written::Blocked { was_ours: false }),
+        Preflight::Modified if !force => return Ok(Written::Blocked(ConflictKind::Edited)),
+        Preflight::Foreign if !force => return Ok(Written::Blocked(ConflictKind::Foreign)),
         Preflight::Modified | Preflight::Foreign => {}
     }
     skx_core::apply(artifact, strategy, cache_source).map(Written::Done)
