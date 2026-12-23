@@ -42,8 +42,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copied into the cache before the directory is replaced, and each rescued
   file is reported. Nothing is deleted silently.
 
+- **`skx sync` never overwrites your files.** A destination that was edited by
+  hand, or that skx never wrote, is kept and reported, and the command exits
+  non-zero. `--force` overwrites, and `skx sync <name>` limits it to one skill.
+  `skx export` and `skx remove` follow the same rule.
+- **`skx remove` on a global skill only deregisters it from this workspace.**
+  Its cache and links are shared, so deleting them broke every other workspace
+  using it. `skx remove <name> --global` deletes it everywhere.
+- `skx sync` and `skx export` exit non-zero when anything could not be written.
+
 ### Fixed
 
+- Adding a skill through skx's own link to it truncated the cached `SKILL.md`
+  to nothing and deleted its scripts. Installs are now staged, then swapped in.
+- A name such as `../../victim` in `skx.toml` made `skx remove` delete that
+  directory. Manifests naming a path are now rejected.
+- One unreadable config, such as an `mcp.json` with comments, aborted the sync
+  before its state was saved, orphaning everything already written.
+- Re-exporting copied the previous export's leftovers into the cache, bringing
+  back files that had been deleted upstream.
+- A directory copied instead of linked always audited as hand-edited.
+- When an agent's skills directory was itself a link to skx's cache, syncing
+  deleted the cached skill.
 - Installing a spec-compliant skill silently destroyed its `license`,
   `compatibility`, `allowed-tools` and `metadata` — including the author —
   and reset an explicit version to the `0.1.0` default. Because skx symlinks

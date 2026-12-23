@@ -10,7 +10,8 @@ use serde_json::Value as JsonValue;
 
 use crate::artifact::{Artifact, LinkStrategy};
 use crate::error::{Result, SkillError};
-use crate::state::{ArtifactKind, ArtifactRecord, hash_content};
+use crate::parser::load_skill;
+use crate::state::{ArtifactKind, ArtifactRecord, artifact_kind_and_sub_key, hash_content};
 
 /// What [`apply`] actually did, used to build the [`crate::ArtifactRecord`]
 /// that gets persisted to state.
@@ -112,7 +113,27 @@ pub fn apply(
         }
         Artifact::OwnedDir { path, source } => {
             create_parent_dirs(path)?;
-            let adopted = adopt_into_cache(path, source)?;
+
+            // A parent of `path` can itself be a link into the cache (say
+            // `~/.claude/skills` -> `~/.config/skx/skills`). Then `path`
+            // *is* the cached skill, and clearing it to make room for a
+            // link would delete the only copy.
+            if is_cache_itself(path, source) {
+                return Ok(WriteResult {
+                    content_hash: hash_tree(source)?,
+                    symlink_target: None,
+                    adopted: Vec::new(),
+                });
+            }
+
+            // Only a link needs the rescue: it replaces the directory the
+            // user's files live in. An export must never feed its own old
+            // output back into the cache, which used to resurrect files
+            // that had been deleted upstream.
+            let adopted = match strategy {
+                LinkStrategy::Symlink => adopt_into_cache(path, source)?,
+                LinkStrategy::Compile => Vec::new(),
+            };
 
             // `Compile` means "produce standalone files" — that's what
             // `skx export` asks for, and a symlink pointing back into the
@@ -190,10 +211,10 @@ pub fn audit_record(record: &ArtifactRecord, fresh_hash: Option<&str>) -> Result
         });
     }
 
-    let Some(disk_bytes) = read_current_bytes(record)? else {
+    let Some(disk_hash) = current_hash(record.kind, &record.path, record.sub_key.as_deref())?
+    else {
         return Ok(DriftStatus::Missing);
     };
-    let disk_hash = hash_content(&disk_bytes);
 
     if disk_hash != record.content_hash {
         return Ok(DriftStatus::UserModified);
@@ -204,39 +225,40 @@ pub fn audit_record(record: &ArtifactRecord, fresh_hash: Option<&str>) -> Result
     })
 }
 
-/// Reads back just the slice of disk content `record` is responsible for:
-/// the whole file for `OwnedFile`, the marked region's inner text for
-/// `Region` (keyed by `record.sub_key` as the marker), or the JSON value at
-/// the pointer for `MergeJson` (keyed by `record.sub_key` as the pointer).
-/// Returns `None` if the file, region, or pointer is missing.
-fn read_current_bytes(record: &ArtifactRecord) -> Result<Option<Vec<u8>>> {
-    match record.kind {
-        // A directory has no single byte stream, so its fingerprint stands
-        // in for one: `hash_tree` already returns a stable digest over
-        // every file beneath it, and hashing that digest again gives
-        // `audit_record` the same shape it uses for every other kind.
+/// Fingerprints just the slice of disk content one artifact is responsible
+/// for: the whole file for `OwnedFile`, every file beneath it for
+/// `OwnedDir`, the marked region's inner text for `Region` (`sub_key` is the
+/// marker), or the JSON value at the pointer for `MergeJson` (`sub_key` is
+/// the pointer). Returns `None` if the file, region, or pointer is missing.
+///
+/// The result is directly comparable with [`WriteResult::content_hash`] and
+/// [`fresh_hash`].
+fn current_hash(kind: ArtifactKind, path: &Path, sub_key: Option<&str>) -> Result<Option<String>> {
+    match kind {
+        // `hash_tree` is already a digest. Hashing it a second time made
+        // every copied (non-symlinked) directory look hand-edited.
         ArtifactKind::OwnedDir => {
-            if !record.path.is_dir() {
+            if !path.is_dir() {
                 return Ok(None);
             }
-            Ok(Some(hash_tree(&record.path)?.into_bytes()))
+            hash_tree(path).map(Some)
         }
-        ArtifactKind::OwnedFile => match std::fs::read(&record.path) {
-            Ok(bytes) => Ok(Some(bytes)),
+        ArtifactKind::OwnedFile => match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(hash_content(&bytes))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(SkillError::Io {
-                path: record.path.clone(),
+                path: path.to_path_buf(),
                 source,
             }),
         },
         ArtifactKind::Region => {
-            let marker = record.sub_key.as_deref().unwrap_or_default();
-            let existing = match std::fs::read_to_string(&record.path) {
+            let marker = sub_key.unwrap_or_default();
+            let existing = match std::fs::read_to_string(path) {
                 Ok(s) => s,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(source) => {
                     return Err(SkillError::Io {
-                        path: record.path.clone(),
+                        path: path.to_path_buf(),
                         source,
                     });
                 }
@@ -247,37 +269,196 @@ fn read_current_bytes(record: &ArtifactRecord) -> Result<Option<Vec<u8>>> {
                 (Some(start_idx), Some(end_idx)) if end_idx > start_idx => {
                     let inner_start = start_idx + start_marker.len();
                     let inner = existing[inner_start..end_idx].trim_matches('\n');
-                    Ok(Some(inner.as_bytes().to_vec()))
+                    Ok(Some(hash_content(inner.as_bytes())))
                 }
                 _ => Ok(None),
             }
         }
         ArtifactKind::MergeJson => {
-            let pointer = record.sub_key.as_deref().unwrap_or("");
-            let existing: JsonValue = match std::fs::read_to_string(&record.path) {
+            let existing: JsonValue = match std::fs::read_to_string(path) {
                 Ok(s) if s.trim().is_empty() => return Ok(None),
                 Ok(s) => serde_json::from_str(&s).map_err(|source| SkillError::InvalidJson {
-                    path: record.path.clone(),
+                    path: path.to_path_buf(),
                     source,
                 })?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(source) => {
                     return Err(SkillError::Io {
-                        path: record.path.clone(),
+                        path: path.to_path_buf(),
                         source,
                     });
                 }
             };
-            match existing.pointer(pointer) {
+            match existing.pointer(sub_key.unwrap_or_default()) {
                 Some(value) => {
                     let bytes = serde_json::to_vec(value)
                         .map_err(|source| SkillError::SerializeJson { source })?;
-                    Ok(Some(bytes))
+                    Ok(Some(hash_content(&bytes)))
                 }
                 None => Ok(None),
             }
         }
     }
+}
+
+/// Whether [`apply`] can write an artifact without destroying something the
+/// user made. See [`preflight`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preflight {
+    /// Nothing there, or what's there already matches what would be
+    /// written, or everything in the way can be adopted into the cache.
+    Clear,
+    /// Exactly what skx wrote last time, so replacing it loses nothing.
+    Untouched,
+    /// skx wrote this, and it has been edited since.
+    Modified,
+    /// Something skx has no record of writing is in the way.
+    Foreign,
+}
+
+/// Decides whether writing `artifact` would destroy user content.
+///
+/// `record` is what skx last wrote there, if anything. This never touches
+/// disk; callers must run it before [`apply`], which overwrites
+/// unconditionally.
+pub fn preflight(
+    artifact: &Artifact,
+    strategy: LinkStrategy,
+    cache_source: Option<&Path>,
+    record: Option<&ArtifactRecord>,
+) -> Result<Preflight> {
+    if let Some(record) = record
+        && audit_record(record, None)? == DriftStatus::InSync
+    {
+        return Ok(Preflight::Untouched);
+    }
+    let blocked = if record.is_some() {
+        Preflight::Modified
+    } else {
+        Preflight::Foreign
+    };
+
+    if let Artifact::OwnedDir { path, source } = artifact {
+        return Ok(if dir_is_replaceable(path, source, strategy)? {
+            Preflight::Clear
+        } else {
+            blocked
+        });
+    }
+
+    let (kind, sub_key) = artifact_kind_and_sub_key(artifact);
+    Ok(
+        match current_hash(kind, artifact.path(), sub_key.as_deref())? {
+            None => Preflight::Clear,
+            Some(disk) if disk == fresh_hash(artifact, strategy, cache_source)? => Preflight::Clear,
+            Some(_) => blocked,
+        },
+    )
+}
+
+/// Whether the directory (or link) at `path` can be replaced by `source`
+/// without losing anything.
+fn dir_is_replaceable(path: &Path, source: &Path, strategy: LinkStrategy) -> Result<bool> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(source) => {
+            return Err(SkillError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(is_cache_link(path, source));
+    }
+    if !metadata.is_dir() {
+        return Ok(false);
+    }
+    if is_cache_itself(path, source) {
+        return Ok(true);
+    }
+
+    for entry in walkdir::WalkDir::new(path).min_depth(1).follow_links(false) {
+        let entry = entry.map_err(|source| SkillError::Walk {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let relative = entry.path().strip_prefix(path).unwrap_or(entry.path());
+        let cached = source.join(relative);
+        let safe = if entry.file_type().is_symlink() {
+            // An older skx linked `SKILL.md` alone; those links are ours.
+            std::fs::read_link(entry.path()).is_ok_and(|target| target == cached)
+                || same_file(entry.path(), &cached)
+        } else if cached.symlink_metadata().is_err() {
+            // Linking adopts files the cache lacks. Exporting has nowhere
+            // to rescue them to.
+            strategy == LinkStrategy::Symlink
+        } else {
+            same_content(entry.path(), &cached)
+        };
+        if !safe {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the symlink at `path` is one skx made: it points at `source`, or
+/// at this same skill in some skx cache (a workspace that has since been
+/// moved, or a scope change).
+fn is_cache_link(path: &Path, source: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(path) else {
+        return false;
+    };
+    if target == source {
+        return true;
+    }
+    target.file_name() == source.file_name()
+        && target.parent().is_some_and(|caches| {
+            caches.ends_with(".skx/skills") || caches.ends_with(".config/skx/skills")
+        })
+}
+
+/// Whether `path` reaches the cached skill through a linked *parent*, so
+/// that it is the cache rather than a link to it.
+fn is_cache_itself(path: &Path, source: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| !m.file_type().is_symlink())
+        && same_file(path, source)
+}
+
+/// Whether two paths resolve to the same place. Comparing the text isn't
+/// enough: macOS spells its temp directory both `/var` and `/private/var`.
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether two files carry the same content.
+///
+/// Two `SKILL.md` files also count as equal when they differ only in
+/// formatting or in `targets`: importing a skill re-renders it and declares
+/// the target it was found under, so the original left at the destination
+/// never matches the cached copy byte for byte.
+fn same_content(a: &Path, b: &Path) -> bool {
+    let (Ok(left), Ok(right)) = (std::fs::read(a), std::fs::read(b)) else {
+        return false;
+    };
+    if left == right {
+        return true;
+    }
+    if a.file_name().is_none_or(|name| name != "SKILL.md") {
+        return false;
+    }
+    let (Ok(mut left), Ok(mut right)) = (load_skill(a), load_skill(b)) else {
+        return false;
+    };
+    left.frontmatter.targets.clear();
+    right.frontmatter.targets.clear();
+    left.frontmatter == right.frontmatter && left.body == right.body
 }
 
 /// The hash [`apply`] would produce for `artifact` right now, without
@@ -1377,5 +1558,96 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(written["mcpServers"].get("a").is_none());
         assert_eq!(written["mcpServers"]["b"]["command"], "cmd-b");
+    }
+
+    fn owned_dir(root: &Path) -> (Artifact, PathBuf, PathBuf) {
+        let source = root.join("cache/foo");
+        let path = root.join("out/foo");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("SKILL.md"), "canonical").unwrap();
+        let artifact = Artifact::OwnedDir {
+            path: path.clone(),
+            source: source.clone(),
+        };
+        (artifact, path, source)
+    }
+
+    #[test]
+    fn a_copied_directory_is_in_sync_until_someone_edits_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (artifact, path, _) = owned_dir(dir.path());
+        let write = apply(&artifact, LinkStrategy::Compile, None).unwrap();
+        let mut record = base_record(ArtifactKind::OwnedDir, path.clone());
+        record.content_hash = write.content_hash;
+
+        assert_eq!(audit_record(&record, None).unwrap(), DriftStatus::InSync);
+        std::fs::write(path.join("SKILL.md"), "edited").unwrap();
+        assert_eq!(
+            audit_record(&record, None).unwrap(),
+            DriftStatus::UserModified
+        );
+    }
+
+    #[test]
+    fn exporting_never_feeds_old_output_back_into_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let (artifact, path, source) = owned_dir(dir.path());
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("deleted-upstream.sh"), "old").unwrap();
+
+        apply(&artifact, LinkStrategy::Compile, None).unwrap();
+
+        assert!(!source.join("deleted-upstream.sh").exists());
+        assert!(!path.join("deleted-upstream.sh").exists());
+    }
+
+    #[test]
+    fn a_directory_with_a_differing_file_is_not_replaceable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (artifact, path, _) = owned_dir(dir.path());
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("extra.md"), "adoptable").unwrap();
+        let check = |strategy| preflight(&artifact, strategy, None, None).unwrap();
+
+        assert_eq!(check(LinkStrategy::Symlink), Preflight::Clear);
+        assert_eq!(check(LinkStrategy::Compile), Preflight::Foreign);
+
+        std::fs::write(path.join("SKILL.md"), "the user's own version").unwrap();
+        assert_eq!(check(LinkStrategy::Symlink), Preflight::Foreign);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_users_own_symlink_is_not_replaceable_but_a_cache_link_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (artifact, path, _) = owned_dir(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let check = || preflight(&artifact, LinkStrategy::Symlink, None, None).unwrap();
+
+        symlink_dir(&dir.path().join("elsewhere/foo"), &path).unwrap();
+        assert_eq!(check(), Preflight::Foreign);
+
+        // The workspace was moved, so skx's own link now dangles.
+        std::fs::remove_file(&path).unwrap();
+        symlink_dir(Path::new("/old/place/.skx/skills/foo"), &path).unwrap();
+        assert_eq!(check(), Preflight::Clear);
+    }
+
+    /// `~/.claude/skills` linked straight at the cache makes the destination
+    /// the cached skill itself; clearing it would delete the only copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_that_is_the_cache_survives_being_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (artifact, path, source) = owned_dir(dir.path());
+        symlink_dir(source.parent().unwrap(), path.parent().unwrap()).unwrap();
+
+        for strategy in [LinkStrategy::Symlink, LinkStrategy::Compile] {
+            apply(&artifact, strategy, None).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(source.join("SKILL.md")).unwrap(),
+                "canonical"
+            );
+        }
     }
 }

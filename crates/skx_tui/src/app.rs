@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use skx_adapters::engine::{SyncOptions, SyncReport, sync_skills};
 use skx_adapters::{LinkStrategy, SkillAdapter};
 use skx_core::{
     CompileCtx, DiscoveredSkill, DriftStatus, Manifest, ManifestEntry, Skill, StateFile,
@@ -238,7 +239,7 @@ pub enum SyncProgress {
         done: usize,
     },
     Finished {
-        written: usize,
+        report: SyncReport,
         state: Box<StateFile>,
     },
     Failed(String),
@@ -1079,8 +1080,8 @@ impl App {
                     job.current = name;
                     job.done = done;
                 }
-                SyncProgress::Finished { written, state } => {
-                    outcome = Some(Ok((written, state)));
+                SyncProgress::Finished { report, state } => {
+                    outcome = Some(Ok((report, state)));
                 }
                 SyncProgress::Failed(e) => outcome = Some(Err(e)),
             }
@@ -1088,14 +1089,16 @@ impl App {
 
         match outcome {
             None => {}
-            Some(Ok((written, state))) => {
+            Some(Ok((report, state))) => {
                 let skills = self.sync.take().map(|j| j.total).unwrap_or(0);
                 self.state = *state;
                 compute_statuses(&mut self.skills, &self.root, &self.home, &self.state);
-                self.set_status(
-                    &format!("synced {skills} skill(s) — {written} artifact(s) written"),
-                    Level::Success,
-                );
+                let (text, level) = sync_summary(skills, &report);
+                if report.is_clean() {
+                    self.set_status(&text, level);
+                } else {
+                    self.set_sticky(text, level);
+                }
             }
             Some(Err(e)) => {
                 self.sync = None;
@@ -1117,65 +1120,66 @@ struct SyncPlan {
 /// determinate bar — the work is countable, and a progress bar that answers
 /// "how much longer" is reassuring in a way a bare spinner never is.
 fn run_sync(mut plan: SyncPlan, tx: &mpsc::Sender<SyncProgress>) {
-    let adapters = skx_adapters::default_adapters();
-    let mut written = 0usize;
-
-    for (index, (entry, skill)) in plan.skills.iter().enumerate() {
-        // A closed channel means the UI is gone (quit mid-sync); stop
-        // rather than finishing work nobody will ever see.
-        if tx
-            .send(SyncProgress::Skill {
-                name: entry.name.clone(),
-                done: index,
-            })
-            .is_err()
-        {
-            return;
-        }
-
-        let cache_file = skx_core::skill_path(entry.scope, &plan.root, &plan.home, &entry.name);
-        let cache = skx_core::skill_dir(entry.scope, &plan.root, &plan.home, &entry.name);
-        let ctx = CompileCtx {
-            root: &plan.root,
-            home: &plan.home,
-            scope: entry.scope,
-            cache: &cache,
-        };
-        for adapter in &adapters {
-            let Ok(output) = adapter.compile(skill, &ctx) else {
-                continue;
-            };
-            for artifact in &output.artifacts {
-                let cache_source = matches!(adapter.link_strategy(), LinkStrategy::Symlink)
-                    .then_some(cache_file.as_path());
-                let Ok(write) = skx_core::apply(artifact, adapter.link_strategy(), cache_source)
-                else {
-                    continue;
-                };
-                let (kind, sub_key) = skx_core::artifact_kind_and_sub_key(artifact);
-                plan.state.upsert(skx_core::ArtifactRecord {
-                    path: artifact.path().to_path_buf(),
-                    sub_key,
-                    skill: entry.name.clone(),
-                    skill_version: skill.frontmatter.version.clone(),
-                    target: adapter.target_name().to_string(),
-                    kind,
-                    content_hash: write.content_hash,
-                    symlink_target: write.symlink_target,
-                });
-                written += 1;
-            }
-        }
-    }
+    let options = SyncOptions {
+        root: &plan.root,
+        home: &plan.home,
+        export_to: None,
+        // Overwriting someone's edits needs more deliberation than one
+        // keypress; the CLI's `--force` is the way to ask for it.
+        force: false,
+    };
+    // A closed channel means the UI is gone (quit mid-sync); stop rather
+    // than finishing work nobody will ever see.
+    let report = sync_skills(&plan.skills, &mut plan.state, &options, |name, done| {
+        tx.send(SyncProgress::Skill {
+            name: name.to_string(),
+            done,
+        })
+        .is_ok()
+    });
 
     let message = match plan.state.save(&skx_core::state_path(&plan.root)) {
         Ok(()) => SyncProgress::Finished {
-            written,
+            report,
             state: Box::new(plan.state),
         },
         Err(e) => SyncProgress::Failed(format!("wrote artifacts but could not save state: {e}")),
     };
     let _ = tx.send(message);
+}
+
+/// One status line for a finished sync, and how loudly to say it.
+fn sync_summary(skills: usize, report: &SyncReport) -> (String, Level) {
+    let mut text = format!(
+        "synced {skills} skill(s) — {} artifact(s) written",
+        report.written
+    );
+    if !report.adopted.is_empty() {
+        text += &format!(", {} file(s) adopted into the cache", report.adopted.len());
+    }
+    if let Some(first) = report.failures.first() {
+        text += &format!(
+            "; {} failed ({}: {})",
+            report.failures.len(),
+            first.skill,
+            first.message
+        );
+    }
+    if let Some(first) = report.conflicts.first() {
+        text += &format!(
+            "; kept {} hand-edited or foreign file(s) — `skx sync {} --force` overwrites",
+            report.conflicts.len(),
+            first.skill
+        );
+    }
+    let level = if !report.failures.is_empty() {
+        Level::Danger
+    } else if !report.conflicts.is_empty() {
+        Level::Warning
+    } else {
+        Level::Success
+    };
+    (text, level)
 }
 
 fn clamp_index(current: usize, delta: isize, len: usize) -> usize {
@@ -1391,6 +1395,25 @@ mod tests {
             vec![TargetStatus::InSync; MATRIX_COLUMNS.len()]
         );
         assert!(skx_core::state_path(&ws.root).exists());
+    }
+
+    #[test]
+    fn sync_keeps_a_hand_edited_file_and_says_so() {
+        let ws = setup();
+        let mut app = App::load(ws.root.clone(), ws.home.clone()).unwrap();
+        sync_to_completion(&mut app, SyncScope::All);
+        let rule = ws.root.join(".cursor/rules/rust-systems-expert.mdc");
+        std::fs::write(&rule, "my edit").unwrap();
+
+        sync_to_completion(&mut app, SyncScope::All);
+
+        assert_eq!(std::fs::read_to_string(&rule).unwrap(), "my edit");
+        assert!(
+            app.status.text().contains("kept 1"),
+            "{}",
+            app.status.text()
+        );
+        assert!(app.status.text().contains("--force"));
     }
 
     #[test]

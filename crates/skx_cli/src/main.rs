@@ -35,7 +35,16 @@ enum Command {
     },
     /// Cleanly remove a skill and unlink across all target agent configs.
     #[command(alias = "rm")]
-    Remove { name: String },
+    Remove {
+        name: String,
+        /// Delete a globally-installed skill for every workspace, not just
+        /// deregister it from this one.
+        #[arg(short = 'g', long)]
+        global: bool,
+        /// Also delete compiled files that were edited by hand.
+        #[arg(long)]
+        force: bool,
+    },
     /// Report SKILL.md files on disk that aren't tracked by skx yet
     /// (report-only — use `skx tui` and press 'd' to actually import).
     Discover {
@@ -48,15 +57,26 @@ enum Command {
     List,
     /// Reconcile symlinks, compile outputs, and fix configuration drift.
     #[command(alias = "s")]
-    Sync,
+    Sync {
+        /// Only sync these skills (default: all of them).
+        names: Vec<String>,
+        /// Overwrite files that were edited by hand or not written by skx.
+        #[arg(long)]
+        force: bool,
+    },
     /// Check for conflicting triggers, broken symlinks, or missing MCP servers.
     Audit,
     /// Compile canonical skills into standalone static files.
     #[command(alias = "ex")]
     Export {
+        /// Only export these skills (default: all of them).
+        names: Vec<String>,
         /// Directory to write the exported files into.
         #[arg(short = 'o', long, default_value = "skx-export")]
         out: String,
+        /// Overwrite files that were edited by hand or not exported by skx.
+        #[arg(long)]
+        force: bool,
     },
     /// Open the full-screen interactive TUI dashboard.
     Tui,
@@ -85,18 +105,26 @@ fn main() -> Result<()> {
             }
             commands::add(&root, &home_dir()?, &source, global)
         }
-        Some(Command::Remove { name }) => commands::remove(&root, &home_dir()?, &name),
+        Some(Command::Remove {
+            name,
+            global,
+            force,
+        }) => commands::remove(&root, &home_dir()?, &name, global, force),
         Some(Command::Discover { paths }) => {
             let extra_roots: Vec<std::path::PathBuf> =
                 paths.into_iter().map(std::path::PathBuf::from).collect();
             commands::discover(&root, &home_dir()?, &extra_roots)
         }
         Some(Command::List) => commands::list(&root),
-        Some(Command::Sync) => commands::sync(&root, &home_dir()?),
+        Some(Command::Sync { names, force }) => commands::sync(&root, &home_dir()?, &names, force),
         Some(Command::Audit) => commands::audit(&root, &home_dir()?),
-        Some(Command::Export { out }) => {
-            commands::export(&root, &home_dir()?, std::path::Path::new(&out))
-        }
+        Some(Command::Export { names, out, force }) => commands::export(
+            &root,
+            &home_dir()?,
+            std::path::Path::new(&out),
+            &names,
+            force,
+        ),
         Some(Command::Tui) | None => skx_tui::run(cli.theme.as_deref()),
     }
 }

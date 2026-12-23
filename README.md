@@ -226,8 +226,11 @@ Synced 1 skill(s), wrote/linked 1 artifact(s).
 Any real file at the destination that skx didn't write is copied into the
 cache before the directory is replaced by a link. Symlinks are skipped —
 those are skx's own prior artifacts — and existing cache entries always win,
-so re-running can't overwrite the canonical copy with a stale one. Nothing
-is deleted silently.
+so re-running can't overwrite the canonical copy with a stale one.
+
+If a file there *differs* from the cached one, there is no safe way to merge
+them, so `skx` leaves the whole directory alone and says so. Move your version
+aside, or run `skx sync <name> --force` to replace it.
 
 ---
 
@@ -236,11 +239,11 @@ is deleted silently.
 | Command             | Alias    | Description                                                                    |
 | ------------------- | -------- | ------------------------------------------------------------------------------ |
 | `skx add <path>`     | `skx a`  | Install a skill from a local path or directory containing a `SKILL.md`. `-g`/`--global` installs into the shared cache instead of this workspace. |
-| `skx remove <name>` | `skx rm` | Unlink every artifact the skill produced, strip it from shared files, and remove it from the cache and manifest. |
+| `skx remove <name>` | `skx rm` | Unlink every artifact the skill produced, strip it from shared files, and remove it from the cache and manifest. A global skill is only deregistered from this workspace; add `-g`/`--global` to delete it everywhere. Hand-edited files are kept unless you pass `--force`. |
 | `skx list`          | `skx ls` | List installed skills, their scopes (global/local), and where they came from.  |
-| `skx sync`          | `skx s`  | Compile every installed skill through every target it declares — symlink where the format allows, write/merge where it doesn't. |
+| `skx sync [name…]`  | `skx s`  | Compile installed skills (all by default) through every target they declare — symlink where the format allows, write/merge where it doesn't. Files you edited or wrote yourself are kept and reported, with a non-zero exit; `--force` overwrites them. |
 | `skx audit`         | —        | Report drift per artifact: not yet synced, in sync, hand-edited, stale (skill changed upstream), or orphaned. |
-| `skx export`        | `skx ex` | Compile every skill into standalone static files under `-o`/`--out` (default `skx-export/`) — always real files, never symlinks, for committing to a repo or feeding to CI. |
+| `skx export [name…]` | `skx ex` | Compile installed skills into standalone static files under `-o`/`--out` (default `skx-export/`) — always real files, never symlinks, for committing to a repo or feeding to CI. Existing files it didn't export are kept unless you pass `--force`. |
 | `skx tui`           | —        | Open the full-screen interactive TUI dashboard (also the default when `skx` is run with no subcommand). |
 
 Installing from a Git repo or registry URL is on the roadmap, not implemented yet — `skx add` rejects anything that looks like a URL with a clear error rather than failing silently.
@@ -295,7 +298,7 @@ A skill only compiles to a target if its own frontmatter declares that target's 
 | **GitHub Copilot**   | — (workspace only)         | `.github/copilot-instructions.md` | Marked region merged into a shared file  |
 | **MCP runtime**      | `~/.config/goose/mcp.json` | `.vscode/mcp.json`                | One JSON-pointer merge per MCP dependency |
 
-Antigravity and Claude Code get a real symlink back to the cached `SKILL.md` — edit the cache once, both stay current, and there's nothing to re-sync until the skill itself changes. Cursor, Copilot, and MCP configs are genuine format translations (or share a file with content you wrote by hand), so those are always written, never linked — `skx sync` re-runs the translation each time, and `skx audit` won't overwrite a file you edited directly.
+Antigravity and Claude Code get a real symlink back to the cached `SKILL.md` — edit the cache once, both stay current, and there's nothing to re-sync until the skill itself changes. Cursor, Copilot, and MCP configs are genuine format translations (or share a file with content you wrote by hand), so those are always written, never linked — `skx sync` re-runs the translation each time, but never over a file you edited directly unless you pass `--force`.
 
 ---
 
@@ -306,7 +309,7 @@ A Cargo workspace with four crates:
 | Crate           | Responsibility                                                                 |
 | --------------- | ------------------------------------------------------------------------------- |
 | `skx_core`      | Canonical schema, YAML frontmatter parser, `skx.toml` manifest, cache path resolution, the write/symlink engine, and drift detection. |
-| `skx_adapters`  | The `SkillAdapter` trait plus one implementation per target (Antigravity, Claude Code, Cursor, Copilot, MCP). |
+| `skx_adapters`  | The `SkillAdapter` trait plus one implementation per target (Antigravity, Claude Code, Cursor, Copilot, MCP), and the sync engine the CLI and TUI share. |
 | `skx_cli`       | The `skx` binary: argument parsing and thin orchestration over `skx_core`/`skx_adapters`. |
 | `skx_tui`       | The ratatui cockpit — a pure, unit-testable `App` data model plus a separate rendering layer. |
 

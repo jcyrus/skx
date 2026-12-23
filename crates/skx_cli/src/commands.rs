@@ -5,10 +5,13 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use skx_adapters::engine::{
+    SyncOptions, SyncReport, global_records, remove_artifacts, sync_skills,
+};
 use skx_core::{
-    ArtifactKind, ArtifactRecord, CompileCtx, DriftStatus, LinkStrategy, Manifest, ManifestEntry,
-    Scope, StateFile, artifact_kind_and_sub_key, default_pick, group_by_name, manifest_path,
+    CompileCtx, DriftStatus, LinkStrategy, Manifest, ManifestEntry, Scope, Skill, SkillName,
+    StateFile, artifact_kind_and_sub_key, default_pick, group_by_name, manifest_path,
     scan_for_unmanaged_skills, state_path,
 };
 
@@ -64,28 +67,53 @@ pub fn init(root: &Path) -> Result<()> {
 /// `.git/`, editor state and build output into the cache.
 const BUNDLED_DIRS: &[&str] = &["scripts", "references", "assets"];
 
-/// Copies any spec directories sitting beside a `SKILL.md` into the cache.
-/// Returns the names of the ones that existed.
-fn copy_bundled_dirs(source_dir: Option<&Path>, dest_dir: &Path) -> Result<Vec<String>> {
-    let Some(source_dir) = source_dir else {
-        return Ok(Vec::new());
-    };
-    let mut copied = Vec::new();
-    for name in BUNDLED_DIRS {
-        let from = source_dir.join(name);
-        if !from.is_dir() {
-            continue;
+/// Copies a skill into the cache, returning which spec directories it had.
+///
+/// Everything is copied to a staging directory before the installed copy is
+/// touched. `source` may reach into `dest_dir` through a link, and replacing
+/// files in place then truncated the very file being read. It also means a
+/// copy that fails halfway leaves the installed skill as it was.
+fn install_into_cache(skill_md: &Path, dest_dir: &Path) -> Result<Vec<String>> {
+    let caches = dest_dir
+        .parent()
+        .context("the cached skill has no parent directory")?;
+    std::fs::create_dir_all(caches)?;
+    let staging = Staging(caches.join(format!(".staging-{}", std::process::id())));
+    std::fs::create_dir(&staging.0)?;
+
+    std::fs::copy(skill_md, staging.0.join("SKILL.md"))?;
+    let mut bundled = Vec::new();
+    if let Some(source_dir) = skill_md.parent() {
+        for name in BUNDLED_DIRS {
+            let from = source_dir.join(name);
+            if from.is_dir() {
+                copy_tree(&from, &staging.0.join(name))?;
+                bundled.push((*name).to_string());
+            }
         }
-        let to = dest_dir.join(name);
+    }
+
+    std::fs::create_dir_all(dest_dir)?;
+    for name in &bundled {
         // Replace rather than merge, so a file deleted upstream doesn't
         // linger in the cache and keep resolving.
+        let to = dest_dir.join(name);
         if to.exists() {
             std::fs::remove_dir_all(&to)?;
         }
-        copy_tree(&from, &to)?;
-        copied.push((*name).to_string());
+        std::fs::rename(staging.0.join(name), &to)?;
     }
-    Ok(copied)
+    std::fs::rename(staging.0.join("SKILL.md"), dest_dir.join("SKILL.md"))?;
+    Ok(bundled)
+}
+
+/// A scratch directory that is deleted however the install ends.
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn copy_tree(source: &Path, dest: &Path) -> Result<()> {
@@ -125,15 +153,26 @@ pub fn add(root: &Path, home: &Path, source: &str, global: bool) -> Result<()> {
     let scope = if global { Scope::Global } else { Scope::Local };
     let dest_dir = skx_core::skill_dir(scope, root, home, skill.frontmatter.name.as_str());
     let dest = dest_dir.join("SKILL.md");
-    std::fs::create_dir_all(&dest_dir)?;
-    std::fs::copy(&skill_md_path, &dest)?;
+
+    // Reached through one of skx's own links, the "source" is the installed
+    // copy. There is nothing to install, and recording the link as where the
+    // skill came from would lose the real origin.
+    if let (Ok(from), Ok(to)) = (skill_md_path.canonicalize(), dest.canonicalize())
+        && from == to
+    {
+        bail!(
+            "{} is already skx's installed copy of {}; nothing to add",
+            source,
+            skill.frontmatter.name
+        );
+    }
 
     // A skill is a directory: the spec allows `scripts/`, `references/` and
     // `assets/` beside `SKILL.md`, and the body refers to them by relative
     // path. Copying only `SKILL.md` left those behind, so every such
     // reference dangled the moment the skill was linked anywhere other than
     // its original directory.
-    let bundled = copy_bundled_dirs(skill_md_path.parent(), &dest_dir)?;
+    let bundled = install_into_cache(&skill_md_path, &dest_dir)?;
     if !bundled.is_empty() {
         println!("Bundled: {}", bundled.join(", "));
     }
@@ -246,178 +285,228 @@ pub fn discover(root: &Path, home: &Path, extra_roots: &[PathBuf]) -> Result<()>
     Ok(())
 }
 
-pub fn sync(root: &Path, home: &Path) -> Result<()> {
-    let manifest = Manifest::load(&manifest_path(root))?;
-    if manifest.skills.is_empty() {
-        println!("No skills installed. Run `skx add <path>` first.");
-        return Ok(());
-    }
-
-    let mut state = StateFile::load(&state_path(root))?;
-    let adapters = skx_adapters::default_adapters();
-    let mut written = 0usize;
-
-    for entry in &manifest.skills {
+/// Loads the cached copy of every entry, reporting the ones that can't be
+/// read. The second value is how many that was.
+fn load_entries(
+    entries: &[ManifestEntry],
+    root: &Path,
+    home: &Path,
+) -> (Vec<(ManifestEntry, Skill)>, usize) {
+    let mut loaded = Vec::new();
+    let mut unreadable = 0usize;
+    for entry in entries {
         let cache_file = skx_core::skill_path(entry.scope, root, home, &entry.name);
-        let skill = match skx_core::load_skill(&cache_file) {
-            Ok(skill) => skill,
+        match skx_core::load_skill(&cache_file) {
+            Ok(skill) => loaded.push((entry.clone(), skill)),
             Err(e) => {
                 eprintln!("skipping {}: {e}", entry.name);
-                continue;
-            }
-        };
-
-        let ctx = CompileCtx {
-            root,
-            home,
-            scope: entry.scope,
-            cache: &skx_core::skill_dir(entry.scope, root, home, &entry.name),
-        };
-        for adapter in &adapters {
-            let output = match adapter.compile(&skill, &ctx) {
-                Ok(output) => output,
-                Err(e) => {
-                    eprintln!("  [{}] {e}", adapter.target_name());
-                    continue;
-                }
-            };
-            for artifact in &output.artifacts {
-                let cache_source = matches!(adapter.link_strategy(), LinkStrategy::Symlink)
-                    .then_some(cache_file.as_path());
-                let write = skx_core::apply(artifact, adapter.link_strategy(), cache_source)?;
-                let (kind, sub_key) = artifact_kind_and_sub_key(artifact);
-                state.upsert(ArtifactRecord {
-                    path: artifact.path().to_path_buf(),
-                    sub_key,
-                    skill: entry.name.clone(),
-                    skill_version: skill.frontmatter.version.clone(),
-                    target: adapter.target_name().to_string(),
-                    kind,
-                    content_hash: write.content_hash,
-                    symlink_target: write.symlink_target,
-                });
-                written += 1;
-
-                // skx moved files the user never asked it to move, so it
-                // says so. This fires once per skill when migrating a
-                // workspace synced by a version that linked SKILL.md alone
-                // and left the surrounding directory real.
-                for file in &write.adopted {
-                    println!(
-                        "  adopted {} into the cache for {}",
-                        file.display(),
-                        entry.name
-                    );
-                }
+                unreadable += 1;
             }
         }
     }
+    (loaded, unreadable)
+}
 
-    state.save(&state_path(root))?;
-    println!(
-        "Synced {} skill(s), wrote/linked {written} artifact(s).",
-        manifest.skills.len()
-    );
+/// Prints everything a sync did that the user should know about, and turns
+/// anything left undone into an error so scripts can see it.
+fn finish_sync(report: &SyncReport, unreadable: usize, command: &str) -> Result<()> {
+    for (skill, file) in &report.adopted {
+        println!("  adopted {} into the cache for {skill}", file.display());
+    }
+    for problem in report.unsupported.iter().chain(&report.failures) {
+        eprintln!("  [{}] {}", problem.target, problem.message);
+    }
+    for conflict in &report.conflicts {
+        let why = if conflict.was_ours {
+            "edited since skx wrote it"
+        } else {
+            "not written by skx"
+        };
+        eprintln!(
+            "  [{} / {}] kept {} — {why}",
+            conflict.skill,
+            conflict.target,
+            conflict.path.display()
+        );
+    }
+    if !report.conflicts.is_empty() {
+        eprintln!("To replace a kept file with skx's version: `skx {command} <name> --force`.");
+    }
+
+    let undone = report.conflicts.len() + report.failures.len() + unreadable;
+    if undone > 0 {
+        bail!("{undone} item(s) were not written");
+    }
     Ok(())
 }
 
-/// Compiles every installed skill into standalone static files under
-/// `out`, for committing to a team repo or feeding to CI/CD — unlike
-/// `sync`, this never depends on `~/.config/skx` or `.skx/` being present
-/// wherever the output ends up.
-///
-/// Two differences from `sync`: output always lands under `out` at
-/// `Scope::Local` regardless of a skill's installed scope (a portable
-/// bundle has no notion of "global"), and every artifact is force-written
-/// as real bytes even for adapters that would normally symlink — a static
-/// export can't point a symlink back at a cache that won't exist once the
-/// bundle is copied elsewhere. Doesn't touch `.skx/state.toml`; this is a
-/// one-shot compile, not a tracked sync.
-pub fn export(root: &Path, home: &Path, out: &Path) -> Result<()> {
+/// The manifest entries called `names`, or all of them if none are given.
+fn select_entries(manifest: &Manifest, names: &[String]) -> Result<Vec<ManifestEntry>> {
+    if names.is_empty() {
+        return Ok(manifest.skills.clone());
+    }
+    names
+        .iter()
+        .map(|name| {
+            manifest
+                .get(name)
+                .cloned()
+                .with_context(|| format!("no installed skill named {name}"))
+        })
+        .collect()
+}
+
+pub fn sync(root: &Path, home: &Path, names: &[String], force: bool) -> Result<()> {
     let manifest = Manifest::load(&manifest_path(root))?;
     if manifest.skills.is_empty() {
         println!("No skills installed. Run `skx add <path>` first.");
         return Ok(());
     }
 
-    std::fs::create_dir_all(out)?;
-    let adapters = skx_adapters::default_adapters();
-    let mut written = 0usize;
-
-    for entry in &manifest.skills {
-        let cache_file = skx_core::skill_path(entry.scope, root, home, &entry.name);
-        let skill = match skx_core::load_skill(&cache_file) {
-            Ok(skill) => skill,
-            Err(e) => {
-                eprintln!("skipping {}: {e}", entry.name);
-                continue;
-            }
-        };
-
-        let ctx = CompileCtx {
-            root: out,
-            home,
-            // Output is redirected into `out`, but the skill itself still
-            // lives wherever it was installed — hence the explicit cache.
-            scope: Scope::Local,
-            cache: &skx_core::skill_dir(entry.scope, root, home, &entry.name),
-        };
-        for adapter in &adapters {
-            let output = match adapter.compile(&skill, &ctx) {
-                Ok(output) => output,
-                Err(e) => {
-                    eprintln!("  [{}] {e}", adapter.target_name());
-                    continue;
-                }
-            };
-            for artifact in &output.artifacts {
-                skx_core::apply(artifact, LinkStrategy::Compile, None)?;
-                written += 1;
-            }
-        }
-    }
+    let entries = select_entries(&manifest, names)?;
+    let mut state = StateFile::load(&state_path(root))?;
+    let (skills, unreadable) = load_entries(&entries, root, home);
+    let options = SyncOptions {
+        root,
+        home,
+        export_to: None,
+        force,
+    };
+    let report = sync_skills(&skills, &mut state, &options, |_, _| true);
+    // Saved before anything is reported, so a partly failed run still
+    // tracks every artifact that reached disk.
+    state.save(&state_path(root))?;
 
     println!(
-        "Exported {} skill(s), wrote {written} file(s) to {}",
-        manifest.skills.len(),
+        "Synced {} skill(s), wrote/linked {} artifact(s).",
+        skills.len(),
+        report.written
+    );
+    finish_sync(&report, unreadable, "sync")
+}
+
+/// Compiles installed skills into standalone static files under `out`, for
+/// committing to a team repo or feeding to CI/CD — unlike `sync`, this never
+/// depends on `~/.config/skx` or `.skx/` being present wherever the output
+/// ends up.
+///
+/// `out` is often an existing repository, so it gets the same protection as
+/// a workspace: files skx didn't export are kept. What was exported is
+/// tracked in `.skx/export-state.toml`, in *this* workspace, so the bundle
+/// itself stays free of skx bookkeeping.
+pub fn export(root: &Path, home: &Path, out: &Path, names: &[String], force: bool) -> Result<()> {
+    let manifest = Manifest::load(&manifest_path(root))?;
+    if manifest.skills.is_empty() {
+        println!("No skills installed. Run `skx add <path>` first.");
+        return Ok(());
+    }
+
+    let entries = select_entries(&manifest, names)?;
+    std::fs::create_dir_all(out)?;
+    // Absolute, so records from different output directories stay distinct.
+    let target_root = out.canonicalize()?;
+    let export_state_path = root.join(".skx/export-state.toml");
+    let mut state = StateFile::load(&export_state_path)?;
+    let (skills, unreadable) = load_entries(&entries, root, home);
+    let options = SyncOptions {
+        root,
+        home,
+        export_to: Some(&target_root),
+        force,
+    };
+    let report = sync_skills(&skills, &mut state, &options, |_, _| true);
+    state.save(&export_state_path)?;
+
+    println!(
+        "Exported {} skill(s), wrote {} file(s) to {}",
+        skills.len(),
+        report.written,
         out.display()
     );
-    Ok(())
+    finish_sync(&report, unreadable, "export")
 }
 
-pub fn remove(root: &Path, home: &Path, name: &str) -> Result<()> {
+/// Uninstalls `name`.
+///
+/// A global skill's cache and links are shared by every workspace that
+/// installed it, and skx has no list of those. So removing one only
+/// deregisters it here unless `global` says to delete it everywhere.
+pub fn remove(root: &Path, home: &Path, name: &str, global: bool, force: bool) -> Result<()> {
     let path = manifest_path(root);
     let mut manifest = Manifest::load(&path)?;
-    let Some(entry) = manifest.remove(name) else {
-        println!("No installed skill named {name}.");
-        return Ok(());
+    let entry = manifest.get(name).cloned();
+    let scope = match (&entry, global) {
+        (Some(entry), true) if entry.scope == Scope::Local => {
+            bail!("{name} is installed in this workspace, not globally; run without --global")
+        }
+        (Some(entry), _) => entry.scope,
+        // Not registered here, but the global copy can still be deleted.
+        (None, true) if SkillName::parse(name).is_ok() => Scope::Global,
+        (None, _) => {
+            println!("No installed skill named {name}.");
+            return Ok(());
+        }
     };
+    let cache_dir = skx_core::skill_dir(scope, root, home, name);
+    if entry.is_none() && !cache_dir.exists() {
+        println!("No global skill named {name}.");
+        return Ok(());
+    }
 
     let mut state = StateFile::load(&state_path(root))?;
-    let records = state.remove_skill(name);
-    for record in &records {
-        match record.kind {
-            ArtifactKind::OwnedFile => skx_core::remove_owned_file(&record.path)?,
-            ArtifactKind::OwnedDir => skx_core::remove_owned_dir(&record.path)?,
-            ArtifactKind::Region => skx_core::remove_region(
-                &record.path,
-                record.sub_key.as_deref().unwrap_or_default(),
-            )?,
-            ArtifactKind::MergeJson => skx_core::remove_json_pointer(
-                &record.path,
-                record.sub_key.as_deref().unwrap_or_default(),
-            )?,
+    let mut records = state.remove_skill(name);
+
+    if scope == Scope::Global && !global {
+        manifest.remove(name);
+        manifest.save(&path)?;
+        state.save(&state_path(root))?;
+        println!("Removed {name} from this workspace.");
+        println!(
+            "Its global copy and links were kept, since other workspaces may use them. \
+             To delete it everywhere: `skx remove {name} --global`."
+        );
+        return Ok(());
+    }
+
+    if scope == Scope::Global
+        && let Ok(skill) = skx_core::load_skill(&cache_dir.join("SKILL.md"))
+    {
+        for record in global_records(&skill, root, home) {
+            if !records
+                .iter()
+                .any(|r| r.path == record.path && r.sub_key == record.sub_key)
+            {
+                records.push(record);
+            }
         }
     }
 
-    let cache_dir = skx_core::cache_dir(entry.scope, root, home).join(&entry.name);
+    let report = remove_artifacts(records, force);
+    for kept in &report.kept {
+        println!(
+            "  kept {} — it was changed outside skx, which no longer tracks it",
+            kept.display()
+        );
+    }
+    if !report.failures.is_empty() {
+        let count = report.failures.len();
+        for (record, error) in report.failures {
+            eprintln!("  [{}] {error}", record.target);
+            state.upsert(record);
+        }
+        // Still installed: the cache and manifest entry stay so the user
+        // can fix the cause and run this again.
+        state.save(&state_path(root))?;
+        bail!("{count} artifact(s) could not be removed, so {name} is still installed");
+    }
+
     if cache_dir.exists() {
         std::fs::remove_dir_all(&cache_dir)?;
     }
-
+    manifest.remove(name);
     manifest.save(&path)?;
     state.save(&state_path(root))?;
-    println!("Removed {name} ({} artifact(s) unlinked).", records.len());
+    println!("Removed {name} ({} artifact(s) unlinked).", report.removed);
     Ok(())
 }
 
