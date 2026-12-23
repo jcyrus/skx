@@ -12,7 +12,7 @@ A working Rust implementation — four crates, 90+ tests, zero clippy warnings. 
 
 - **Spec-compliant frontmatter:** Implements the [Agent Skills spec](https://agentskills.io/specification) — `name`, `description`, `license`, `compatibility`, `allowed-tools` and `metadata` — alongside `skx`'s own `triggers`, `targets` and `mcp_dependencies`. Any key `skx` doesn't model is **preserved verbatim** through a round-trip rather than silently dropped, which matters because `skx` symlinks its rendered copy over the original.
 - **Universal Skill Engine:** Write standard canonical markdown (`SKILL.md`) with rich frontmatter. `skx` translates triggers and globs into each target agent's own dialect — a Cursor `glob` override wins when present, otherwise canonical `triggers` are translated for you.
-- **A skill is a directory:** `SKILL.md` plus the spec's optional `scripts/`, `references/` and `assets/`. All of it is cached and linked together, so relative file references in a skill body resolve wherever the skill is synced or exported to.
+- **A skill is a directory:** `SKILL.md` plus everything beside it, not only the spec's `scripts/`, `references/` and `assets/`. Hidden files, `node_modules` and similar are left out, as are links leading outside the skill. The rest is cached and linked together, so relative file references in a skill body resolve wherever the skill is synced or exported to.
 - **Sync, Symlinks & Static Export:** Zero-copy symlinks for targets whose format *is* the canonical one (Antigravity, Claude Code) — instant updates, no double-editing. `skx export` compiles everything into standalone static files instead, for committing to a team repo or feeding to CI, where a symlink back into `~/.config/skx` wouldn't survive the trip.
 - **Interactive TUI Cockpit:** Keyboard-driven dashboard (`k9s`/`btop`/`lazygit` style) — a workspace drift-and-token meter across the top, a full-width skill table (author, version, **approximate context cost**, and a per-target status column) above a **markdown-rendered** preview and a live agent matrix. `/` filters, `j`/`k` navigate, `Tab` switches pane, `Space` toggles a target on/off, `s` syncs, `?` shows the key map.
 - **MCP Tool Bundling:** Pair markdown instructions with the Model Context Protocol servers they depend on — `skx` merges each one into the target runtime's `mcp.json` at its own key, never clobbering servers other skills or the user configured directly.
@@ -70,7 +70,13 @@ skx add ../my-skills/rust-expert
 skx add ../my-skills/rust-expert --global
 ```
 
-A skill's own `targets:` block in its frontmatter decides which agents it compiles to — see the spec below. (Installing from a Git URL or registry isn't implemented yet; `skx add` only accepts a local path or a directory containing a `SKILL.md`.)
+A skill's own `targets:` block in its frontmatter decides which agents it compiles to — see the spec below. Most published skills don't have one, since it's specific to `skx`, so choose the agents yourself:
+
+```bash
+skx add ../my-skills/rust-expert --agent claude_code,cursor
+```
+
+Your choice is kept when you `add` the skill again to update it. (Installing from a Git URL or registry isn't implemented yet; `skx add` only accepts a local path or a directory containing a `SKILL.md`.)
 
 ### 3. Compile it into your agent configs
 
@@ -238,8 +244,9 @@ aside, or run `skx sync <name> --force` to replace it.
 
 | Command             | Alias    | Description                                                                    |
 | ------------------- | -------- | ------------------------------------------------------------------------------ |
-| `skx add <path>`     | `skx a`  | Install a skill from a local path or directory containing a `SKILL.md`. `-g`/`--global` installs into the shared cache instead of this workspace. |
+| `skx add <path>`     | `skx a`  | Install a skill from a local path or directory containing a `SKILL.md`. `--agent claude_code,cursor` compiles it for exactly those agents, whatever it declares. `-g`/`--global` installs into the shared cache instead of this workspace. |
 | `skx remove <name>` | `skx rm` | Unlink every artifact the skill produced, strip it from shared files, and remove it from the cache and manifest. A global skill is only deregistered from this workspace; add `-g`/`--global` to delete it everywhere. Hand-edited files are kept unless you pass `--force`. |
+| `skx discover [path…]` | —     | Report skills on disk that skx doesn't manage yet, including linked ones and `~/.agents/skills`, plus any it can't parse. Import them with `d` in `skx tui`. |
 | `skx list`          | `skx ls` | List installed skills, their scopes (global/local), and where they came from.  |
 | `skx sync [name…]`  | `skx s`  | Compile installed skills (all by default) through every target they declare — symlink where the format allows, write/merge where it doesn't. Files you edited or wrote yourself are kept and reported, with a non-zero exit; `--force` overwrites them. |
 | `skx audit`         | —        | Report drift per artifact: not yet synced, in sync, hand-edited, stale (skill changed upstream), or orphaned. |
@@ -284,7 +291,7 @@ mcp_dependencies:
 - Structure error types using `thiserror` for internal libraries and `anyhow` for application boundaries.
 ```
 
-A skill only compiles to a target if its own frontmatter declares that target's block — there's no implicit "compile everywhere." Adding an empty `cursor: {}` block is enough to opt in without an override; a per-target override (like Cursor's `glob`) takes precedence over the top-level `triggers` when both are present, otherwise `triggers` is translated for you. `mcp_dependencies` is separate from `targets` — it applies to whatever MCP-capable runtime is configured, with no `targets.mcp` block needed.
+A skill only compiles to a target if its own frontmatter declares that target's block — there's no implicit "compile everywhere." Adding an empty `cursor: {}` block is enough to opt in without an override; a per-target override (like Cursor's `glob`) takes precedence over the top-level `triggers` when both are present, otherwise `triggers` is translated for you. With neither, the Cursor rule is left to its description, and Cursor decides when to load it. `mcp_dependencies` is separate from `targets` — it applies to whatever MCP-capable runtime is configured, with no `targets.mcp` block needed.
 
 ---
 

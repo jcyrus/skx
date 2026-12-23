@@ -25,10 +25,6 @@ impl SkillAdapter for McpAdapter {
     }
 
     fn compile(&self, skill: &Skill, ctx: &CompileCtx) -> Result<CompiledOutput> {
-        if skill.frontmatter.mcp_dependencies.is_empty() {
-            return Ok(CompiledOutput::default());
-        }
-
         let path = match ctx.scope {
             Scope::Local => ctx.root.join(".vscode/mcp.json"),
             Scope::Global => ctx.home.join(".config/goose/mcp.json"),
@@ -36,8 +32,7 @@ impl SkillAdapter for McpAdapter {
 
         let artifacts = skill
             .frontmatter
-            .mcp_dependencies
-            .iter()
+            .mcp_servers()
             .map(|dep| {
                 let mut value = json!({
                     "command": dep.command,

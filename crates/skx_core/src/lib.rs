@@ -12,6 +12,7 @@ pub mod cache;
 pub mod config;
 pub mod discover;
 pub mod error;
+pub mod install;
 pub mod manifest;
 pub mod model;
 pub mod parser;
@@ -22,11 +23,12 @@ pub use artifact::{Artifact, CompileCtx, CompiledOutput, LinkStrategy};
 pub use cache::{HOME_OVERRIDE, cache_dir, home_dir, skill_dir, skill_path};
 pub use config::{Config, ThemePreference, config_path};
 pub use discover::{
-    DiscoveredSkill, FoundIn, default_pick, group_by_name, scan_for_unmanaged_skills,
+    DiscoveredSkill, FoundIn, Scan, default_pick, group_by_name, scan_for_unmanaged_skills,
 };
 pub use error::{Result, SkillError};
+pub use install::{Contents, Installed, install_skill};
 pub use manifest::{Manifest, ManifestEntry, manifest_path};
-pub use model::{Frontmatter, McpDependency, Scope, Skill, SkillName, unknown_targets};
+pub use model::{Frontmatter, McpDependency, McpEntry, Scope, Skill, SkillName, unknown_targets};
 pub use parser::{discover_skills, load_skill, parse_skill, render_skill, split_frontmatter};
 pub use state::{
     ArtifactKind, ArtifactRecord, StateFile, artifact_kind_and_sub_key, hash_content, state_path,

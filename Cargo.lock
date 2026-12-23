@@ -1865,13 +1865,13 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs",
+ "serde_yaml",
  "skx_adapters",
  "skx_core",
  "skx_tui",
  "tempfile",
  "tracing",
  "tracing-subscriber",
- "walkdir",
 ]
 
 [[package]]

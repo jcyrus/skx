@@ -18,7 +18,16 @@ use skx_core::{
     Scope, Skill, StateFile, artifact_kind_and_sub_key,
 };
 
-use crate::{AdapterError, Artifact, SkillAdapter, default_adapters};
+use crate::{AdapterError, Artifact, KNOWN_TARGET_IDS, SkillAdapter, default_adapters};
+
+/// Whether `skill` names no agent skx can compile for, and so installs
+/// without ever reaching one. True of most published skills, since `targets`
+/// is skx's own field. Callers should say so rather than report success.
+pub fn reaches_no_agent(skill: &Skill) -> bool {
+    let targets = &skill.frontmatter.targets;
+    !KNOWN_TARGET_IDS.iter().any(|id| targets.contains_key(*id))
+        && skill.frontmatter.mcp_servers().next().is_none()
+}
 
 /// Where a sync writes, and how insistent it is.
 pub struct SyncOptions<'a> {

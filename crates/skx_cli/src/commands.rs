@@ -2,17 +2,18 @@
 //! all the actual parsing/writing/drift logic lives in `skx_core`, and
 //! target-specific compilation lives in `skx_adapters`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use skx_adapters::KNOWN_TARGET_IDS;
 use skx_adapters::engine::{
-    SyncOptions, SyncReport, global_records, remove_artifacts, sync_skills,
+    SyncOptions, SyncReport, global_records, reaches_no_agent, remove_artifacts, sync_skills,
 };
 use skx_core::{
-    CompileCtx, DriftStatus, LinkStrategy, Manifest, ManifestEntry, Scope, Skill, SkillName,
-    StateFile, artifact_kind_and_sub_key, default_pick, group_by_name, manifest_path,
-    scan_for_unmanaged_skills, state_path,
+    CompileCtx, Contents, DriftStatus, LinkStrategy, Manifest, ManifestEntry, Scope, Skill,
+    SkillName, StateFile, artifact_kind_and_sub_key, default_pick, group_by_name, manifest_path,
+    scan_for_unmanaged_skills, state_path, unknown_targets,
 };
 
 pub fn init(root: &Path) -> Result<()> {
@@ -60,84 +61,72 @@ pub fn init(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Directories the Agent Skills spec defines alongside `SKILL.md`.
+/// Resolves `--agent` values to target ids, accepting the spellings people
+/// actually type (`claude`, `claude-code`).
+fn parse_agents(agents: &[String]) -> Result<Vec<&'static str>> {
+    agents
+        .iter()
+        .map(|raw| {
+            let wanted = match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+                "claude" => "claude_code".to_string(),
+                other => other.to_string(),
+            };
+            KNOWN_TARGET_IDS
+                .iter()
+                .find(|id| **id == wanted)
+                .copied()
+                .with_context(|| {
+                    format!(
+                        "unknown agent {raw:?}; expected one of: {}",
+                        KNOWN_TARGET_IDS.join(", ")
+                    )
+                })
+        })
+        .collect()
+}
+
+/// The `targets` block to install `skill` with.
 ///
-/// An allowlist rather than "copy everything": a skill is often authored
-/// inside a git checkout, and mirroring the whole directory would drag
-/// `.git/`, editor state and build output into the cache.
-const BUNDLED_DIRS: &[&str] = &["scripts", "references", "assets"];
-
-/// Copies a skill into the cache, returning which spec directories it had.
-///
-/// Everything is copied to a staging directory before the installed copy is
-/// touched. `source` may reach into `dest_dir` through a link, and replacing
-/// files in place then truncated the very file being read. It also means a
-/// copy that fails halfway leaves the installed skill as it was.
-fn install_into_cache(skill_md: &Path, dest_dir: &Path) -> Result<Vec<String>> {
-    let caches = dest_dir
-        .parent()
-        .context("the cached skill has no parent directory")?;
-    std::fs::create_dir_all(caches)?;
-    let staging = Staging(caches.join(format!(".staging-{}", std::process::id())));
-    std::fs::create_dir(&staging.0)?;
-
-    std::fs::copy(skill_md, staging.0.join("SKILL.md"))?;
-    let mut bundled = Vec::new();
-    if let Some(source_dir) = skill_md.parent() {
-        for name in BUNDLED_DIRS {
-            let from = source_dir.join(name);
-            if from.is_dir() {
-                copy_tree(&from, &staging.0.join(name))?;
-                bundled.push((*name).to_string());
-            }
-        }
+/// `agents` picks exactly which agents it compiles for, keeping whatever
+/// config the skill has for each. Otherwise the skill's own choice stands,
+/// and if it makes none, so does the choice already made for the `installed`
+/// copy, so updating a skill doesn't silently disconnect it.
+fn choose_targets(
+    skill: &Skill,
+    installed: Option<&Skill>,
+    agents: &[&str],
+) -> BTreeMap<String, serde_yaml::Value> {
+    let own = &skill.frontmatter.targets;
+    let previous = installed.map(|s| &s.frontmatter.targets);
+    if agents.is_empty() {
+        return match previous {
+            Some(previous) if own.is_empty() => previous.clone(),
+            _ => own.clone(),
+        };
     }
-
-    std::fs::create_dir_all(dest_dir)?;
-    for name in &bundled {
-        // Replace rather than merge, so a file deleted upstream doesn't
-        // linger in the cache and keep resolving.
-        let to = dest_dir.join(name);
-        if to.exists() {
-            std::fs::remove_dir_all(&to)?;
-        }
-        std::fs::rename(staging.0.join(name), &to)?;
-    }
-    std::fs::rename(staging.0.join("SKILL.md"), dest_dir.join("SKILL.md"))?;
-    Ok(bundled)
+    agents
+        .iter()
+        .map(|agent| {
+            let config = own
+                .get(*agent)
+                .or_else(|| previous.and_then(|p| p.get(*agent)))
+                // Asking for an agent by name overrides `enabled: false`.
+                .filter(|c| c.get("enabled").and_then(|e| e.as_bool()) != Some(false))
+                .cloned()
+                .unwrap_or_else(|| serde_yaml::Value::Mapping(Default::default()));
+            (agent.to_string(), config)
+        })
+        .collect()
 }
 
-/// A scratch directory that is deleted however the install ends.
-struct Staging(PathBuf);
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn copy_tree(source: &Path, dest: &Path) -> Result<()> {
-    std::fs::create_dir_all(dest)?;
-    for entry in walkdir::WalkDir::new(source).min_depth(1) {
-        let entry = entry?;
-        let relative = entry.path().strip_prefix(source).unwrap_or(entry.path());
-        let target = dest.join(relative);
-        if entry.file_type().is_dir() {
-            std::fs::create_dir_all(&target)?;
-        } else {
-            std::fs::copy(entry.path(), &target)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn add(root: &Path, home: &Path, source: &str, global: bool) -> Result<()> {
+pub fn add(root: &Path, home: &Path, source: &str, global: bool, agents: &[String]) -> Result<()> {
     if source.contains("://") {
         bail!(
             "URL sources aren't supported yet — pass a local path to a SKILL.md \
              file or a directory containing one."
         );
     }
+    let agents = parse_agents(agents)?;
 
     let source_path = Path::new(source);
     let skill_md_path = if source_path.is_dir() {
@@ -149,52 +138,109 @@ pub fn add(root: &Path, home: &Path, source: &str, global: bool) -> Result<()> {
         bail!("no SKILL.md found at {}", skill_md_path.display());
     }
 
-    let skill = skx_core::load_skill(&skill_md_path)?;
+    let mut skill = skx_core::load_skill(&skill_md_path)?;
+    let name = skill.frontmatter.name.to_string();
     let scope = if global { Scope::Global } else { Scope::Local };
-    let dest_dir = skx_core::skill_dir(scope, root, home, skill.frontmatter.name.as_str());
+    let dest_dir = skx_core::skill_dir(scope, root, home, &name);
     let dest = dest_dir.join("SKILL.md");
 
     // Reached through one of skx's own links, the "source" is the installed
     // copy. There is nothing to install, and recording the link as where the
     // skill came from would lose the real origin.
-    if let (Ok(from), Ok(to)) = (skill_md_path.canonicalize(), dest.canonicalize())
-        && from == to
-    {
-        bail!(
-            "{} is already skx's installed copy of {}; nothing to add",
-            source,
-            skill.frontmatter.name
+    let real_source = skill_md_path.canonicalize()?;
+    if dest.canonicalize().is_ok_and(|to| to == real_source) {
+        bail!("{source} is already skx's installed copy of {name}; nothing to add");
+    }
+
+    let installed = skx_core::load_skill(&dest).ok();
+    let targets = choose_targets(&skill, installed.as_ref(), &agents);
+    let rendered = if targets == skill.frontmatter.targets {
+        None
+    } else {
+        if agents.is_empty() {
+            let kept: Vec<&str> = targets.keys().map(String::as_str).collect();
+            println!("Kept the installed copy's targets: {}", kept.join(", "));
+        }
+        skill.frontmatter.targets = targets;
+        Some(skx_core::render_skill(&skill)?)
+    };
+
+    // Given a file rather than a directory, only trust its surroundings to
+    // be the skill if the directory is named for it, as the spec requires.
+    let is_skill_dir = source_path.is_dir()
+        || real_source
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|dir| dir == name.as_str());
+    let contents = if is_skill_dir {
+        Contents::WholeDirectory
+    } else {
+        Contents::SpecDirectories
+    };
+    let copied = skx_core::install_skill(&skill_md_path, rendered.as_deref(), &dest_dir, contents)?;
+    if !copied.bundled.is_empty() {
+        println!("Bundled: {}", copied.bundled.join(", "));
+    }
+    for link in &copied.skipped_links {
+        eprintln!(
+            "  skipped {} — a link that leads outside the skill, loops, or is broken",
+            link.display()
         );
     }
 
-    // A skill is a directory: the spec allows `scripts/`, `references/` and
-    // `assets/` beside `SKILL.md`, and the body refers to them by relative
-    // path. Copying only `SKILL.md` left those behind, so every such
-    // reference dangled the moment the skill was linked anywhere other than
-    // its original directory.
-    let bundled = install_into_cache(&skill_md_path, &dest_dir)?;
-    if !bundled.is_empty() {
-        println!("Bundled: {}", bundled.join(", "));
-    }
-
+    let version = skill.frontmatter.effective_version().to_string();
     let path = manifest_path(root);
     let mut manifest = Manifest::load(&path)?;
     manifest.upsert(ManifestEntry {
-        name: skill.frontmatter.name.to_string(),
+        name: name.clone(),
         source: source.to_string(),
         scope,
-        version: skill.frontmatter.version.clone(),
+        version: version.clone(),
     });
     manifest.save(&path)?;
 
     println!(
-        "Added {} v{} ({scope:?} scope) → {}",
-        skill.frontmatter.name,
-        skill.frontmatter.version,
+        "Added {name} v{version} ({scope:?} scope) → {}",
         dest.display()
     );
-    println!("Run `skx sync` to compile it into your agent configs.");
+    for unknown in unknown_targets(&skill.frontmatter, KNOWN_TARGET_IDS) {
+        eprintln!(
+            "warning: {name} declares an unknown target {unknown:?}; known targets are {}",
+            KNOWN_TARGET_IDS.join(", ")
+        );
+    }
+    if reaches_no_agent(&skill) {
+        println!(
+            "It declares no agent to compile for, so `skx sync` won't write it anywhere yet. \
+             Choose with `skx add {source} --agent claude_code` (or {}).",
+            KNOWN_TARGET_IDS
+                .iter()
+                .filter(|id| **id != "claude_code")
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    } else {
+        println!("Run `skx sync` to compile it into your agent configs.");
+    }
     Ok(())
+}
+
+/// Names the skills that are installed but reach no agent, so that a run
+/// which wrote nothing for them doesn't read as success.
+fn note_unreachable<'a>(skills: impl Iterator<Item = &'a Skill>) {
+    let names: Vec<&str> = skills
+        .filter(|skill| reaches_no_agent(skill))
+        .map(|skill| skill.frontmatter.name.as_str())
+        .collect();
+    if !names.is_empty() {
+        println!(
+            "note: {} skill(s) declare no agent, so nothing is compiled for them: {}",
+            names.len(),
+            names.join(", ")
+        );
+        println!("Choose agents with `skx add <path> --agent <agent>`, or Space in `skx tui`.");
+    }
 }
 
 pub fn list(root: &Path) -> Result<()> {
@@ -235,7 +281,11 @@ fn target_hint(skill: &skx_core::DiscoveredSkill) -> String {
 /// `skx tui` and press `d`.
 pub fn discover(root: &Path, home: &Path, extra_roots: &[PathBuf]) -> Result<()> {
     let manifest = Manifest::load(&manifest_path(root))?;
-    let found = scan_for_unmanaged_skills(&manifest, root, home, extra_roots);
+    let scan = scan_for_unmanaged_skills(&manifest, root, home, extra_roots);
+    for error in &scan.unreadable {
+        eprintln!("unreadable: {error}");
+    }
+    let found = scan.found;
 
     if found.is_empty() {
         println!("No unmanaged skills found.");
@@ -251,7 +301,7 @@ pub fn discover(root: &Path, home: &Path, extra_roots: &[PathBuf]) -> Result<()>
             println!(
                 "{} v{} ({:?}){} — {}",
                 skill.skill.frontmatter.name,
-                skill.skill.frontmatter.version,
+                skill.skill.frontmatter.effective_version(),
                 skill.scope_hint,
                 target_hint(skill),
                 skill.path.display()
@@ -268,7 +318,7 @@ pub fn discover(root: &Path, home: &Path, extra_roots: &[PathBuf]) -> Result<()>
                 let marker = if i == pick { "*" } else { " " };
                 println!(
                     "  {marker} v{} ({:?}){} — {}",
-                    skill.skill.frontmatter.version,
+                    skill.skill.frontmatter.effective_version(),
                     skill.scope_hint,
                     target_hint(skill),
                     skill.path.display()
@@ -382,6 +432,7 @@ pub fn sync(root: &Path, home: &Path, names: &[String], force: bool) -> Result<(
         skills.len(),
         report.written
     );
+    note_unreachable(skills.iter().map(|(_, skill)| skill));
     finish_sync(&report, unreadable, "sync")
 }
 
@@ -423,6 +474,7 @@ pub fn export(root: &Path, home: &Path, out: &Path, names: &[String], force: boo
         report.written,
         out.display()
     );
+    note_unreachable(skills.iter().map(|(_, skill)| skill));
     finish_sync(&report, unreadable, "export")
 }
 
@@ -517,6 +569,7 @@ pub fn audit(root: &Path, home: &Path) -> Result<()> {
 
     let mut seen: HashSet<(PathBuf, Option<String>)> = HashSet::new();
     let mut issues = 0usize;
+    let mut loaded = Vec::new();
 
     for entry in &manifest.skills {
         let cache_file = skx_core::skill_path(entry.scope, root, home, &entry.name);
@@ -569,6 +622,7 @@ pub fn audit(root: &Path, home: &Path) -> Result<()> {
                 }
             }
         }
+        loaded.push(skill);
     }
 
     for record in &state.artifacts {
@@ -584,6 +638,7 @@ pub fn audit(root: &Path, home: &Path) -> Result<()> {
         }
     }
 
+    note_unreachable(loaded.iter());
     if issues == 0 {
         println!("Everything in sync.");
     } else {

@@ -29,8 +29,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Ctrl-Z` suspends and resumes cleanly instead of leaving the terminal in
   raw mode.
 
+- **`skx add --agent`** now works: it compiles a skill for exactly the agents
+  named, including skills that declare none. The choice survives re-adding.
+- `skx add` warns about unknown targets, and `add`, `sync` and `audit` name any
+  skill that declares no agent instead of reporting success.
+- `skx discover` finds symlinked skills and `~/.agents/skills`, and lists
+  skills it can't parse.
+
 ### Changed
 
+- **`skx add` installs everything beside `SKILL.md`**, not only `scripts/`,
+  `references/` and `assets/`. Hidden files, dependencies and caches are left
+  out, and links are never followed outside the skill.
+- A Cursor target with no `glob` or `triggers` now compiles to a rule Cursor
+  applies by description, instead of failing.
 - **A skill is now a directory, not a file.** Symlinking targets link the
   whole skill directory rather than just `SKILL.md`, so `scripts/`,
   `references/` and `assets/` travel with it. `skx add` copies those spec
@@ -53,6 +65,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Skills with list-style `allowed-tools`, nested `metadata` or by-name
+  `mcp_dependencies` were rejected. They now load, and keep those fields as
+  written.
+- Importing a skill in the TUI copied only its `SKILL.md`.
 - Adding a skill through skx's own link to it truncated the cached `SKILL.md`
   to nothing and deleted its scripts. Installs are now staged, then swapped in.
 - A name such as `../../victim` in `skx.toml` made `skx remove` delete that

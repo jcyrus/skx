@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
 
 use crate::error::{Result, SkillError};
 use crate::model::{Frontmatter, Skill};
@@ -37,18 +40,51 @@ pub fn split_frontmatter<'a>(source: &'a str, path: &Path) -> Result<(&'a str, &
 /// Parses a raw `SKILL.md` document (frontmatter + body) into a [`Skill`].
 pub fn parse_skill(source: &str, path: &Path) -> Result<Skill> {
     let (frontmatter_yaml, body) = split_frontmatter(source, path)?;
-    let frontmatter: Frontmatter = serde_yaml::from_str(frontmatter_yaml).map_err(|source| {
-        SkillError::InvalidFrontmatter {
-            path: path.to_path_buf(),
-            source,
-        }
-    })?;
+    let mut frontmatter: Frontmatter =
+        serde_yaml::from_str(frontmatter_yaml).map_err(|source| {
+            SkillError::InvalidFrontmatter {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+    restore_metadata_text(&mut frontmatter, frontmatter_yaml);
 
     Ok(Skill {
         frontmatter,
         body: body.to_string(),
         source_path: Some(path.to_path_buf()),
     })
+}
+
+/// Puts back the text of scalars that YAML read as numbers.
+///
+/// `version: 1.10` parses as the number 1.1, which is a different version.
+/// The spec defines metadata values as strings, so wherever they can be read
+/// that way, they are.
+fn restore_metadata_text(frontmatter: &mut Frontmatter, yaml: &str) {
+    #[derive(Deserialize)]
+    struct AllText {
+        metadata: BTreeMap<String, String>,
+    }
+    #[derive(Deserialize)]
+    struct OnlyVersion {
+        metadata: Version,
+    }
+    #[derive(Deserialize)]
+    struct Version {
+        version: String,
+    }
+
+    let text = if let Ok(all) = serde_yaml::from_str::<AllText>(yaml) {
+        all.metadata
+    } else if let Ok(only) = serde_yaml::from_str::<OnlyVersion>(yaml) {
+        BTreeMap::from([("version".to_string(), only.metadata.version)])
+    } else {
+        return;
+    };
+    for (key, value) in text {
+        frontmatter.metadata.insert(key, value.into());
+    }
 }
 
 /// Reads and parses a `SKILL.md` file from disk.

@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::SkillError;
@@ -42,7 +44,7 @@ pub struct Frontmatter {
     #[serde(default)]
     pub targets: BTreeMap<String, serde_yaml::Value>,
     #[serde(default)]
-    pub mcp_dependencies: Vec<McpDependency>,
+    pub mcp_dependencies: Vec<McpEntry>,
 
     // ── Agent Skills spec fields ────────────────────────────────────────
     // Everything below is optional in the spec and skipped when absent, so
@@ -57,18 +59,22 @@ pub struct Frontmatter {
     /// network access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compatibility: Option<String>,
-    /// Space-separated list of pre-approved tools. Experimental in the
-    /// spec, and hyphenated there rather than snake_case.
+    /// Pre-approved tools. Experimental in the spec, and hyphenated there
+    /// rather than snake_case. The spec says a space-separated string, but
+    /// many published skills use a YAML list, so the value is kept as
+    /// written; skx only ever passes it through.
     #[serde(
         default,
         rename = "allowed-tools",
         skip_serializing_if = "Option::is_none"
     )]
-    pub allowed_tools: Option<String>,
-    /// Arbitrary string→string metadata. The spec's own example puts
-    /// `author` here, which makes this the canonical home for attribution.
+    pub allowed_tools: Option<serde_yaml::Value>,
+    /// Arbitrary metadata. The spec's own example puts `author` here, which
+    /// makes this the canonical home for attribution. The spec says values
+    /// are strings, but published skills nest lists and maps here too, and
+    /// rejecting the whole skill over a field skx ignores helps nobody.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: BTreeMap<String, String>,
+    pub metadata: BTreeMap<String, serde_yaml::Value>,
 
     /// Every frontmatter key `skx` doesn't model, preserved verbatim.
     ///
@@ -84,7 +90,7 @@ pub struct Frontmatter {
 impl Frontmatter {
     /// Who wrote this skill, per the spec's `metadata.author` convention.
     pub fn author(&self) -> Option<&str> {
-        self.metadata.get("author").map(String::as_str)
+        self.metadata.get("author").and_then(|v| v.as_str())
     }
 
     /// The skill's effective version.
@@ -95,11 +101,21 @@ impl Frontmatter {
     /// metadata value wins whenever no explicit top-level one was given.
     pub fn effective_version(&self) -> &str {
         if self.version == default_version()
-            && let Some(from_metadata) = self.metadata.get("version")
+            && let Some(from_metadata) = self.metadata.get("version").and_then(|v| v.as_str())
         {
             return from_metadata;
         }
         &self.version
+    }
+
+    /// The MCP servers this skill defines well enough to configure.
+    pub fn mcp_servers(&self) -> impl Iterator<Item = &McpDependency> {
+        self.mcp_dependencies
+            .iter()
+            .filter_map(|entry| match entry {
+                McpEntry::Server(server) => Some(server),
+                McpEntry::Name(_) => None,
+            })
     }
 
     /// Rough context cost of loading this skill, in tokens.
@@ -211,6 +227,41 @@ impl PartialEq<str> for SkillName {
 impl PartialEq<&str> for SkillName {
     fn eq(&self, other: &&str) -> bool {
         self.0 == *other
+    }
+}
+
+/// One item of `mcp_dependencies`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum McpEntry {
+    Server(McpDependency),
+    /// Just a server's name (`- github`), as other tools write it. There is
+    /// no command to configure, so skx keeps it and compiles nothing.
+    Name(String),
+}
+
+// By hand rather than `untagged`, which buffers its input: that would turn
+// `args: [8080]` into a number and then reject it, and would replace a
+// useful "missing field `command`" with "did not match any variant".
+impl<'de> Deserialize<'de> for McpEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EntryVisitor;
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = McpEntry;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an MCP server name or definition")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<McpEntry, E> {
+                Ok(McpEntry::Name(name.to_string()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<McpEntry, A::Error> {
+                McpDependency::deserialize(MapAccessDeserializer::new(map)).map(McpEntry::Server)
+            }
+        }
+        deserializer.deserialize_any(EntryVisitor)
     }
 }
 

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use skx_adapters::engine::{SyncOptions, SyncReport, sync_skills};
+use skx_adapters::engine::{SyncOptions, SyncReport, reaches_no_agent, sync_skills};
 use skx_adapters::{LinkStrategy, SkillAdapter};
 use skx_core::{
     CompileCtx, DiscoveredSkill, DriftStatus, Manifest, ManifestEntry, Skill, StateFile,
@@ -240,6 +240,8 @@ pub enum SyncProgress {
     },
     Finished {
         report: SyncReport,
+        /// How many of the synced skills name no agent to compile for.
+        unreachable: usize,
         state: Box<StateFile>,
     },
     Failed(String),
@@ -452,15 +454,22 @@ impl App {
     /// found anything. A clean scan just leaves a status message — there's
     /// nothing to review.
     pub fn open_discover(&mut self) {
-        let found =
-            skx_core::scan_for_unmanaged_skills(&self.manifest, &self.root, &self.home, &[]);
+        let scan = skx_core::scan_for_unmanaged_skills(&self.manifest, &self.root, &self.home, &[]);
+        let unreadable = match scan.unreadable.len() {
+            0 => String::new(),
+            n => format!(" ({n} unreadable — see `skx discover`)"),
+        };
+        let found = scan.found;
         if found.is_empty() {
-            self.set_status("No unmanaged skills found.", Level::Info);
+            self.set_status(
+                &format!("No unmanaged skills found.{unreadable}"),
+                Level::Info,
+            );
             return;
         }
         self.status = Status::sticky(
             format!(
-                "{} unmanaged skill(s) found — Space toggle · Enter import · Esc cancel",
+                "{} unmanaged skill(s) found{unreadable} — Space toggle · Enter import · Esc cancel",
                 found.len()
             ),
             Level::Info,
@@ -494,23 +503,11 @@ impl App {
         };
 
         let mut imported = 0usize;
+        let mut failed: Vec<String> = Vec::new();
         for (i, candidate) in state.candidates.iter().enumerate() {
             if !state.included[i] {
                 continue;
             }
-            let dest = skx_core::skill_path(
-                candidate.scope_hint,
-                &self.root,
-                &self.home,
-                candidate.skill.frontmatter.name.as_str(),
-            );
-            let Some(parent) = dest.parent() else {
-                continue;
-            };
-            if std::fs::create_dir_all(parent).is_err() {
-                continue;
-            }
-
             // Keep the skill working exactly where it was already being
             // read from directly: if it was found under a Claude Code or
             // Antigravity skills directory and doesn't already declare
@@ -526,17 +523,25 @@ impl App {
                     .entry(key.to_string())
                     .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
             }
-            let Ok(rendered) = skx_core::render_skill(&skill) else {
-                continue;
-            };
-            if std::fs::write(&dest, rendered).is_err() {
+            let name = skill.frontmatter.name.to_string();
+            let dest = skx_core::skill_dir(candidate.scope_hint, &self.root, &self.home, &name);
+            let installed = skx_core::render_skill(&skill).and_then(|rendered| {
+                skx_core::install_skill(
+                    &candidate.path,
+                    Some(&rendered),
+                    &dest,
+                    skx_core::Contents::WholeDirectory,
+                )
+            });
+            if let Err(e) = installed {
+                failed.push(format!("{name}: {e}"));
                 continue;
             }
             self.manifest.upsert(ManifestEntry {
-                name: candidate.skill.frontmatter.name.to_string(),
+                name,
                 source: candidate.path.display().to_string(),
                 scope: candidate.scope_hint,
-                version: candidate.skill.frontmatter.version.clone(),
+                version: skill.frontmatter.effective_version().to_string(),
             });
             imported += 1;
         }
@@ -546,10 +551,19 @@ impl App {
                 self.skills = load_skills(&self.manifest, &self.root, &self.home);
                 compute_statuses(&mut self.skills, &self.root, &self.home, &self.state);
                 self.recompute_visible();
-                self.set_status(
-                    &format!("imported {imported} skill(s) — press S to sync them"),
-                    Level::Success,
-                );
+                match failed.first() {
+                    None => self.set_status(
+                        &format!("imported {imported} skill(s) — press S to sync them"),
+                        Level::Success,
+                    ),
+                    Some(first) => self.set_sticky(
+                        format!(
+                            "imported {imported} skill(s); {} failed ({first})",
+                            failed.len()
+                        ),
+                        Level::Danger,
+                    ),
+                }
             }
             Err(e) => {
                 self.set_sticky(
@@ -1080,8 +1094,12 @@ impl App {
                     job.current = name;
                     job.done = done;
                 }
-                SyncProgress::Finished { report, state } => {
-                    outcome = Some(Ok((report, state)));
+                SyncProgress::Finished {
+                    report,
+                    unreachable,
+                    state,
+                } => {
+                    outcome = Some(Ok((report, unreachable, state)));
                 }
                 SyncProgress::Failed(e) => outcome = Some(Err(e)),
             }
@@ -1089,11 +1107,11 @@ impl App {
 
         match outcome {
             None => {}
-            Some(Ok((report, state))) => {
+            Some(Ok((report, unreachable, state))) => {
                 let skills = self.sync.take().map(|j| j.total).unwrap_or(0);
                 self.state = *state;
                 compute_statuses(&mut self.skills, &self.root, &self.home, &self.state);
-                let (text, level) = sync_summary(skills, &report);
+                let (text, level) = sync_summary(skills, unreachable, &report);
                 if report.is_clean() {
                     self.set_status(&text, level);
                 } else {
@@ -1141,6 +1159,11 @@ fn run_sync(mut plan: SyncPlan, tx: &mpsc::Sender<SyncProgress>) {
     let message = match plan.state.save(&skx_core::state_path(&plan.root)) {
         Ok(()) => SyncProgress::Finished {
             report,
+            unreachable: plan
+                .skills
+                .iter()
+                .filter(|(_, skill)| reaches_no_agent(skill))
+                .count(),
             state: Box::new(plan.state),
         },
         Err(e) => SyncProgress::Failed(format!("wrote artifacts but could not save state: {e}")),
@@ -1149,11 +1172,14 @@ fn run_sync(mut plan: SyncPlan, tx: &mpsc::Sender<SyncProgress>) {
 }
 
 /// One status line for a finished sync, and how loudly to say it.
-fn sync_summary(skills: usize, report: &SyncReport) -> (String, Level) {
+fn sync_summary(skills: usize, unreachable: usize, report: &SyncReport) -> (String, Level) {
     let mut text = format!(
         "synced {skills} skill(s) — {} artifact(s) written",
         report.written
     );
+    if unreachable > 0 {
+        text += &format!("; {unreachable} declare no agent (Space to choose one)");
+    }
     if !report.adopted.is_empty() {
         text += &format!(", {} file(s) adopted into the cache", report.adopted.len());
     }
@@ -1249,7 +1275,7 @@ fn target_status(
     adapters: &[Box<dyn SkillAdapter>],
 ) -> TargetStatus {
     let declared = if target_id == "mcp" {
-        !skill.frontmatter.mcp_dependencies.is_empty()
+        skill.frontmatter.mcp_servers().next().is_some()
     } else {
         skill.frontmatter.targets.contains_key(target_id)
     };
@@ -1395,6 +1421,38 @@ mod tests {
             vec![TargetStatus::InSync; MATRIX_COLUMNS.len()]
         );
         assert!(skx_core::state_path(&ws.root).exists());
+    }
+
+    /// The layout `npx skills` leaves behind: a shared copy linked into the
+    /// agent, using files outside the spec's directories, with no `targets`.
+    #[cfg(unix)]
+    #[test]
+    fn importing_a_linked_skill_brings_all_its_files_and_syncs_cleanly() {
+        let ws = setup();
+        let shared = ws.home.join(".agents/skills/linked");
+        write_hand_installed_skill(&shared.join("SKILL.md"), "linked", "1.0.0");
+        std::fs::create_dir_all(shared.join("rules")).unwrap();
+        std::fs::write(shared.join("rules/a.md"), "rule").unwrap();
+        let link = ws.home.join(".claude/skills/linked");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&shared, &link).unwrap();
+
+        let mut app = App::load(ws.root.clone(), ws.home.clone()).unwrap();
+        app.open_discover();
+        app.commit_discover();
+        sync_to_completion(&mut app, SyncScope::All);
+
+        assert!(!app.status.text().contains("kept"), "{}", app.status.text());
+        let cache = skx_core::skill_dir(Scope::Global, &ws.root, &ws.home, "linked");
+        assert_eq!(std::fs::read_link(&link).unwrap(), cache);
+        assert_eq!(
+            std::fs::read_to_string(link.join("rules/a.md")).unwrap(),
+            "rule"
+        );
+        assert!(
+            shared.join("SKILL.md").is_file(),
+            "the original is left alone"
+        );
     }
 
     #[test]

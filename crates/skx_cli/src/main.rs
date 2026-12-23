@@ -30,7 +30,10 @@ enum Command {
         source: String,
         #[arg(short = 'g', long)]
         global: bool,
-        #[arg(long = "agent")]
+        /// Compile for exactly these agents, whatever the skill declares:
+        /// antigravity, claude_code, cursor, copilot. Repeat or separate
+        /// with commas.
+        #[arg(long = "agent", value_delimiter = ',')]
         agents: Vec<String>,
     },
     /// Cleanly remove a skill and unlink across all target agent configs.
@@ -97,14 +100,7 @@ fn main() -> Result<()> {
             source,
             global,
             agents,
-        }) => {
-            if !agents.is_empty() {
-                eprintln!(
-                    "note: --agent is not yet used to filter targets; every target the skill declares will be compiled on `skx sync`"
-                );
-            }
-            commands::add(&root, &home_dir()?, &source, global)
-        }
+        }) => commands::add(&root, &home_dir()?, &source, global, &agents),
         Some(Command::Remove {
             name,
             global,

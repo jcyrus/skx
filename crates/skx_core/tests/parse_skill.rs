@@ -74,7 +74,7 @@ fn parses_real_skill_md_fixture() {
     assert_eq!(cursor.glob, "**/*.rs");
 
     assert_eq!(skill.frontmatter.mcp_dependencies.len(), 1);
-    let dep = &skill.frontmatter.mcp_dependencies[0];
+    let dep = skill.frontmatter.mcp_servers().next().unwrap();
     assert_eq!(dep.name, "rust-analyzer-mcp");
     assert_eq!(dep.command, "rust-analyzer-mcp");
     assert_eq!(dep.args, vec!["--stdio".to_string()]);
@@ -162,7 +162,10 @@ fn spec_optional_fields_are_parsed() {
         fm.compatibility.as_deref(),
         Some("Requires python3 and network access")
     );
-    assert_eq!(fm.allowed_tools.as_deref(), Some("Bash Read Write"));
+    assert_eq!(
+        fm.allowed_tools.as_ref().and_then(|v| v.as_str()),
+        Some("Bash Read Write")
+    );
     assert_eq!(fm.author(), Some("example-org"));
 }
 
@@ -220,4 +223,35 @@ fn approx_tokens_scales_with_content() {
     ));
     assert!(small.frontmatter.approx_tokens(&small.body) < 10);
     assert!((950..=1010).contains(&large.frontmatter.approx_tokens(&large.body)));
+}
+
+/// Shapes taken from published skills. None of them concern anything skx
+/// acts on, so none is a reason to refuse the skill, or to change it.
+#[test]
+fn frontmatter_that_strays_from_the_spec_is_kept_as_written() {
+    let raw = "---\nname: x\ndescription: d\nallowed-tools:\n- Bash(git:*)\n- Read\nmetadata:\n  docs:\n  - https://example.com\n  openclaw:\n    emoji: x\n  version: 1.10\nmcp_dependencies:\n- github\n- name: local\n  command: serve\n  args: [8080]\n---\nbody\n";
+    let skill = parse(raw);
+    let fm = &skill.frontmatter;
+    assert_eq!(fm.effective_version(), "1.10", "not the number 1.1");
+    let servers: Vec<_> = fm.mcp_servers().collect();
+    assert_eq!(servers.len(), 1, "a bare name can't be configured");
+    assert_eq!(servers[0].args, ["8080"]);
+
+    let rendered = skx_core::render_skill(&skill).unwrap();
+    for kept in [
+        "- Bash(git:*)",
+        "- https://example.com",
+        "emoji: x",
+        "- github",
+    ] {
+        assert!(rendered.contains(kept), "lost {kept:?} from:\n{rendered}");
+    }
+    assert_eq!(parse(&rendered).frontmatter, skill.frontmatter);
+}
+
+#[test]
+fn an_incomplete_mcp_server_still_says_what_is_missing() {
+    let raw = "---\nname: x\ndescription: d\nmcp_dependencies:\n- name: srv\n---\nbody\n";
+    let error = parse_skill(raw, Path::new("SKILL.md")).unwrap_err();
+    assert!(error.to_string().contains("command"), "{error}");
 }

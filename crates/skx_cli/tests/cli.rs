@@ -755,3 +755,88 @@ fn exporting_into_an_existing_repo_keeps_its_files() {
     );
     assert_eq!(env.read(&format!("repo/{LINKED}/NOTES.md")), "team notes");
 }
+
+/// Published skills don't have skx's `targets` field.
+const PUBLISHED_SKILL: &str = "---\nname: published\ndescription: does a thing\nallowed-tools:\n  - Read\nmetadata:\n  version: 1.10\n  docs: [a, b]\n---\nSee rules/a.md\n";
+
+fn setup_published() -> TestEnv {
+    let env = setup();
+    std::fs::write(env.skill_src.join("SKILL.md"), PUBLISHED_SKILL).unwrap();
+    std::fs::create_dir_all(env.skill_src.join("rules")).unwrap();
+    std::fs::write(env.skill_src.join("rules/a.md"), "rule").unwrap();
+    env
+}
+
+#[test]
+fn a_published_skill_works_once_given_an_agent() {
+    let env = setup_published();
+    env.add(&["--agent", "claude-code,cursor"]);
+    env.ok(&["sync"]);
+
+    assert_eq!(env.read(".claude/skills/published/rules/a.md"), "rule");
+    assert!(
+        env.read(".cursor/rules/published.mdc")
+            .contains("does a thing")
+    );
+    assert!(!env.workspace.join(".agents").exists());
+    assert!(env.ok(&["audit"]).contains("Everything in sync"));
+    assert!(env.ok(&["list"]).contains("published v1.10"));
+    // Frontmatter skx doesn't act on survives being rewritten.
+    assert!(
+        env.read(".skx/skills/published/SKILL.md")
+            .contains("- Read")
+    );
+}
+
+#[test]
+fn a_skill_that_reaches_no_agent_is_called_out() {
+    let env = setup_published();
+    let source = env.skill_src.to_str().unwrap();
+    assert!(env.ok(&["add", source]).contains("--agent"));
+    for command in ["sync", "audit"] {
+        let text = env.ok(&[command]);
+        assert!(text.contains("declare no agent"), "{command}: {text}");
+        assert!(text.contains("published"), "{command}: {text}");
+    }
+}
+
+#[test]
+fn updating_a_skill_keeps_the_agents_chosen_for_it() {
+    let env = setup_published();
+    env.add(&["--agent", "claude"]);
+    env.add(&[]);
+    env.ok(&["sync"]);
+    assert!(env.workspace.join(".claude/skills/published").exists());
+}
+
+#[test]
+fn choosing_agents_narrows_a_skill_that_declares_more() {
+    let env = setup();
+    env.add(&["--agent", "cursor"]);
+    env.ok(&["sync"]);
+    // Its own config for that agent still applies.
+    assert!(env.read(CURSOR_RULE).contains("**/*.rs"));
+    assert!(!env.workspace.join(LINKED).exists());
+}
+
+#[test]
+fn misspelt_agents_are_caught() {
+    let env = setup_published();
+    let source = env.skill_src.to_str().unwrap();
+    let output = env.skx(&["add", source, "--agent", "cursr"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("claude_code"),
+        "{}",
+        stderr(&output)
+    );
+
+    let typo = PUBLISHED_SKILL.replace(
+        "allowed-tools:",
+        "targets: {claude-code: {}}\nallowed-tools:",
+    );
+    std::fs::write(env.skill_src.join("SKILL.md"), typo).unwrap();
+    let output = env.skx(&["add", source]);
+    assert!(output.status.success());
+    assert!(stderr(&output).contains("unknown target \"claude-code\""));
+}
