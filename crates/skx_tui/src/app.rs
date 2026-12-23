@@ -40,7 +40,8 @@ pub enum TargetStatus {
     /// Declared and in sync as of the last sync/audit computation.
     InSync,
     /// Declared, but at least one artifact is missing, user-modified, or
-    /// stale relative to a fresh compile.
+    /// stale relative to a fresh compile. Or no longer declared, with an
+    /// artifact still in place until the next sync removes it.
     NeedsAttention,
     /// The adapter failed to compile this skill for this target (e.g.
     /// Cursor with no glob and no triggers).
@@ -1065,6 +1066,7 @@ impl App {
             root: self.root.clone(),
             home: self.home.clone(),
             state: self.state.clone(),
+            installed: self.manifest.skills.clone(),
             skills: chosen,
         };
         let total = plan.skills.len();
@@ -1131,6 +1133,7 @@ struct SyncPlan {
     root: PathBuf,
     home: PathBuf,
     state: StateFile,
+    installed: Vec<ManifestEntry>,
     skills: Vec<(ManifestEntry, Skill)>,
 }
 
@@ -1142,6 +1145,7 @@ fn run_sync(mut plan: SyncPlan, tx: &mpsc::Sender<SyncProgress>) {
         root: &plan.root,
         home: &plan.home,
         export_to: None,
+        installed: &plan.installed,
         // Overwriting someone's edits needs more deliberation than one
         // keypress; the CLI's `--force` is the way to ask for it.
         force: false,
@@ -1177,6 +1181,9 @@ fn sync_summary(skills: usize, unreachable: usize, report: &SyncReport) -> (Stri
         "synced {skills} skill(s) — {} artifact(s) written",
         report.written
     );
+    if !report.removed.is_empty() {
+        text += &format!(", {} removed", report.removed.len());
+    }
     if unreachable > 0 {
         text += &format!("; {unreachable} declare no agent (Space to choose one)");
     }
@@ -1279,8 +1286,18 @@ fn target_status(
     } else {
         skill.frontmatter.targets.contains_key(target_id)
     };
+    // Turned off but not synced since, so the agent still has it.
+    let leftover = state
+        .artifacts
+        .iter()
+        .any(|record| record.skill == entry.name && record.target == target_id);
+    let undeclared = if leftover {
+        TargetStatus::NeedsAttention
+    } else {
+        TargetStatus::NotDeclared
+    };
     if !declared {
-        return TargetStatus::NotDeclared;
+        return undeclared;
     }
 
     let Some(adapter) = adapters.iter().find(|a| a.target_name() == target_id) else {
@@ -1297,7 +1314,7 @@ fn target_status(
         Err(_) => return TargetStatus::Error,
     };
     if output.artifacts.is_empty() {
-        return TargetStatus::NotDeclared;
+        return undeclared;
     }
 
     let cache_file = skx_core::skill_path(entry.scope, root, home, &entry.name);
@@ -1453,6 +1470,26 @@ mod tests {
             shared.join("SKILL.md").is_file(),
             "the original is left alone"
         );
+    }
+
+    #[test]
+    fn a_disabled_target_needs_attention_until_sync_removes_it() {
+        let ws = setup();
+        let mut app = App::load(ws.root.clone(), ws.home.clone()).unwrap();
+        sync_to_completion(&mut app, SyncScope::All);
+        let rule = ws.root.join(".cursor/rules/rust-systems-expert.mdc");
+        let column = MATRIX_COLUMNS.iter().position(|&c| c == "cursor").unwrap();
+        app.matrix_selected = column;
+
+        // The agent still reads the file, so "not declared" would be a lie.
+        app.toggle_selected_target();
+        assert_eq!(app.skills[0].statuses[column], TargetStatus::NeedsAttention);
+        assert_eq!(app.pending_sync_count(), 1);
+
+        sync_to_completion(&mut app, SyncScope::Selected);
+        assert_eq!(app.skills[0].statuses[column], TargetStatus::NotDeclared);
+        assert!(!rule.exists());
+        assert!(app.status.text().contains("1 removed"));
     }
 
     #[test]

@@ -65,6 +65,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Turning off a target, or moving a skill between local and global, left the
+  old files active in the agent. `skx sync` and `skx export` now remove them,
+  and the TUI marks the target as needing attention until then.
+- An MCP server shared by several skills was deleted when any one of them was
+  removed.
 - Skills with list-style `allowed-tools`, nested `metadata` or by-name
   `mcp_dependencies` were rejected. They now load, and keep those fields as
   written.
