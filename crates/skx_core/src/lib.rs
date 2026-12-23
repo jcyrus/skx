@@ -18,6 +18,7 @@ pub mod model;
 pub mod parser;
 pub mod state;
 pub mod sync;
+mod yaml_edit;
 
 pub use artifact::{Artifact, CompileCtx, CompiledOutput, LinkStrategy};
 pub use cache::{HOME_OVERRIDE, cache_dir, home_dir, skill_dir, skill_path};
@@ -35,5 +36,5 @@ pub use state::{
 };
 pub use sync::{
     DriftStatus, Preflight, WriteResult, apply, audit_record, fresh_hash, preflight,
-    remove_json_pointer, remove_owned_dir, remove_owned_file, remove_region,
+    remove_json_pointer, remove_owned_dir, remove_owned_file, remove_region, remove_yaml_entry,
 };

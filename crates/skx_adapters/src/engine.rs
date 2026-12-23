@@ -93,6 +93,15 @@ pub struct Problem {
     pub message: String,
 }
 
+/// An artifact a sync deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removed {
+    pub skill: String,
+    pub path: PathBuf,
+    /// Only the skill's part of a shared file went; the file is still there.
+    pub from_shared_file: bool,
+}
+
 /// Everything a sync did and declined to do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -100,9 +109,9 @@ pub struct SyncReport {
     /// `(skill, relative path)` of files moved into the cache. skx moved
     /// files nobody asked it to move, so callers must say so.
     pub adopted: Vec<(String, PathBuf)>,
-    /// `(skill, path)` of artifacts deleted because the skill no longer
-    /// produces them: a target was turned off, or its scope changed.
-    pub removed: Vec<(String, PathBuf)>,
+    /// Artifacts deleted because the skill no longer produces them: a
+    /// target was turned off, or its scope changed.
+    pub removed: Vec<Removed>,
     /// `(skill, path)` of global artifacts this workspace stopped using.
     /// Other workspaces may still need them, so they were left in place.
     pub left_shared: Vec<(String, PathBuf)>,
@@ -264,7 +273,11 @@ fn prune(
             continue;
         }
         match remove_one(&record, options.force) {
-            Ok(Removal::Removed) => report.removed.push(named),
+            Ok(Removal::Removed) => report.removed.push(Removed {
+                from_shared_file: record.sub_key.is_some(),
+                skill: record.skill,
+                path: record.path,
+            }),
             Ok(Removal::AlreadyGone) => {}
             Ok(Removal::Kept) => {
                 report.conflicts.push(Conflict {
@@ -487,6 +500,7 @@ fn remove_one(record: &ArtifactRecord, force: bool) -> skx_core::Result<Removal>
         ArtifactKind::OwnedDir => skx_core::remove_owned_dir(&record.path)?,
         ArtifactKind::Region => skx_core::remove_region(&record.path, sub_key)?,
         ArtifactKind::MergeJson => skx_core::remove_json_pointer(&record.path, sub_key)?,
+        ArtifactKind::MergeYaml => skx_core::remove_yaml_entry(&record.path, sub_key)?,
     }
     Ok(Removal::Removed)
 }

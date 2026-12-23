@@ -32,7 +32,7 @@ pub enum LinkStrategy {
 /// - Antigravity/Claude Code/Cursor each get their own file skx fully owns.
 /// - GitHub Copilot's `copilot-instructions.md` is shared with the user;
 ///   skx owns only the region between its start/end markers.
-/// - MCP configs (`.vscode/mcp.json`, `goose/mcp.json`) are shared
+/// - MCP configs (`.mcp.json`, Goose's `config.yaml`) are shared
 ///   structured files; skx owns only specific keys.
 ///
 /// Modeling `Region`/`MergeJson` distinctly (instead of "just write files")
@@ -59,6 +59,14 @@ pub enum Artifact {
         pointer: String,
         value: JsonValue,
     },
+    /// skx owns only the entry `section.key` of a YAML config the user also
+    /// edits directly, and comments: the rest of the text is left as it is.
+    MergeYaml {
+        path: PathBuf,
+        section: String,
+        key: String,
+        value: JsonValue,
+    },
     /// skx owns this whole directory, mirrored from `source` in the cache.
     ///
     /// The Agent Skills spec defines a skill as a *directory* — `SKILL.md`
@@ -81,6 +89,7 @@ impl Artifact {
             Artifact::OwnedFile { path, .. } => path,
             Artifact::Region { path, .. } => path,
             Artifact::MergeJson { path, .. } => path,
+            Artifact::MergeYaml { path, .. } => path,
             Artifact::OwnedDir { path, .. } => path,
         }
     }

@@ -12,6 +12,7 @@ use crate::artifact::{Artifact, LinkStrategy};
 use crate::error::{Result, SkillError};
 use crate::parser::load_skill;
 use crate::state::{ArtifactKind, ArtifactRecord, artifact_kind_and_sub_key, hash_content};
+use crate::yaml_edit::{self, EditError};
 
 /// What [`apply`] actually did, used to build the [`crate::ArtifactRecord`]
 /// that gets persisted to state.
@@ -166,10 +167,32 @@ pub fn apply(
                 path: path.to_path_buf(),
                 source,
             })?;
-            let value_bytes =
-                serde_json::to_vec(value).map_err(|source| SkillError::SerializeJson { source })?;
             Ok(WriteResult {
-                content_hash: hash_content(&value_bytes),
+                content_hash: hash_json(value)?,
+                symlink_target: None,
+                adopted: Vec::new(),
+            })
+        }
+        Artifact::MergeYaml {
+            path,
+            section,
+            key,
+            value,
+        } => {
+            create_parent_dirs(path)?;
+            let existing = read_if_present(path)?.unwrap_or_default();
+            let yaml = serde_yaml::to_value(value).map_err(|source| SkillError::InvalidYaml {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let merged = yaml_edit::set(&existing, section, key, &yaml)
+                .map_err(|error| yaml_error(path, error))?;
+            std::fs::write(path, merged).map_err(|source| SkillError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            Ok(WriteResult {
+                content_hash: hash_json(&without_empty(value))?,
                 symlink_target: None,
                 adopted: Vec::new(),
             })
@@ -290,13 +313,23 @@ fn current_hash(kind: ArtifactKind, path: &Path, sub_key: Option<&str>) -> Resul
                 }
             };
             match existing.pointer(sub_key.unwrap_or_default()) {
-                Some(value) => {
-                    let bytes = serde_json::to_vec(value)
-                        .map_err(|source| SkillError::SerializeJson { source })?;
-                    Ok(Some(hash_content(&bytes)))
-                }
+                Some(value) => hash_json(value).map(Some),
                 None => Ok(None),
             }
+        }
+        ArtifactKind::MergeYaml => {
+            let Some(existing) = read_if_present(path)? else {
+                return Ok(None);
+            };
+            let (section, key) = split_yaml_key(sub_key.unwrap_or_default());
+            let found =
+                yaml_edit::get(&existing, section, key).map_err(|error| yaml_error(path, error))?;
+            let Some(value) = found else {
+                return Ok(None);
+            };
+            let value = serde_json::to_value(value)
+                .map_err(|source| SkillError::SerializeJson { source })?;
+            hash_json(&without_empty(&value)).map(Some)
         }
     }
 }
@@ -502,11 +535,8 @@ pub fn fresh_hash(
         },
         Artifact::OwnedDir { source, .. } => hash_tree(source),
         Artifact::Region { contents, .. } => Ok(hash_content(contents.trim_end().as_bytes())),
-        Artifact::MergeJson { value, .. } => {
-            let bytes =
-                serde_json::to_vec(value).map_err(|source| SkillError::SerializeJson { source })?;
-            Ok(hash_content(&bytes))
-        }
+        Artifact::MergeJson { value, .. } => hash_json(value),
+        Artifact::MergeYaml { value, .. } => hash_json(&without_empty(value)),
     }
 }
 
@@ -591,7 +621,7 @@ pub fn remove_json_pointer(path: &Path, pointer: &str) -> Result<()> {
             }
         }
         if let Some(obj) = current.as_object_mut() {
-            obj.remove(last);
+            obj.shift_remove(last);
         }
     }
 
@@ -601,6 +631,74 @@ pub fn remove_json_pointer(path: &Path, pointer: &str) -> Result<()> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Removes `section/key` (see [`ArtifactRecord::sub_key`]) from the YAML
+/// config at `path`, if present, leaving the rest of its text untouched.
+pub fn remove_yaml_entry(path: &Path, sub_key: &str) -> Result<()> {
+    let Some(existing) = read_if_present(path)? else {
+        return Ok(());
+    };
+    let (section, key) = split_yaml_key(sub_key);
+    let edited =
+        yaml_edit::remove(&existing, section, key).map_err(|error| yaml_error(path, error))?;
+    std::fs::write(path, edited).map_err(|source| SkillError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn split_yaml_key(sub_key: &str) -> (&str, &str) {
+    sub_key.split_once('/').unwrap_or((sub_key, ""))
+}
+
+fn yaml_error(path: &Path, error: EditError) -> SkillError {
+    let path = path.to_path_buf();
+    match error {
+        EditError::Parse(source) => SkillError::InvalidYaml { path, source },
+        EditError::Layout => SkillError::UneditableYaml { path },
+    }
+}
+
+fn read_if_present(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(SkillError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Fingerprints a JSON value by content, so reordering its keys, by hand or
+/// by a formatter, doesn't read as an edit.
+fn hash_json(value: &JsonValue) -> Result<String> {
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    let bytes =
+        serde_json::to_vec(&sorted).map_err(|source| SkillError::SerializeJson { source })?;
+    Ok(hash_content(&bytes))
+}
+
+/// `value` less its empty fields. Goose rewrites its whole config when any
+/// setting changes, adding `bundled: null` and `available_tools: []` to every
+/// entry, which shouldn't make each one look hand-edited.
+fn without_empty(value: &JsonValue) -> JsonValue {
+    let Some(fields) = value.as_object() else {
+        return value.clone();
+    };
+    fields
+        .iter()
+        .filter(|(_, field)| match field {
+            JsonValue::Null => false,
+            JsonValue::String(s) => !s.is_empty(),
+            JsonValue::Array(items) => !items.is_empty(),
+            JsonValue::Object(map) => !map.is_empty(),
+            _ => true,
+        })
+        .map(|(key, field)| (key.clone(), field.clone()))
+        .collect()
 }
 
 fn create_parent_dirs(path: &Path) -> Result<()> {
