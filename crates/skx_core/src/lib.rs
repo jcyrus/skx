@@ -32,6 +32,6 @@ pub use state::{
     ArtifactKind, ArtifactRecord, StateFile, artifact_kind_and_sub_key, hash_content, state_path,
 };
 pub use sync::{
-    DriftStatus, WriteResult, apply, audit_record, fresh_hash, remove_json_pointer,
-    remove_owned_dir, remove_owned_file, remove_region,
+    DriftStatus, Preflight, WriteResult, apply, audit_record, fresh_hash, preflight,
+    remove_json_pointer, remove_owned_dir, remove_owned_file, remove_region,
 };

@@ -53,10 +53,22 @@ impl Manifest {
             path: path.to_path_buf(),
             source,
         })?;
-        toml::from_str(&raw).map_err(|source| SkillError::InvalidManifest {
-            path: path.to_path_buf(),
-            source: Box::new(source),
-        })
+        let manifest: Self =
+            toml::from_str(&raw).map_err(|source| SkillError::InvalidManifest {
+                path: path.to_path_buf(),
+                source: Box::new(source),
+            })?;
+        // Names become path segments that `sync` writes to and `remove`
+        // deletes, and this file may have come from someone else's repo.
+        for entry in &manifest.skills {
+            if !is_single_segment(&entry.name) {
+                return Err(SkillError::InvalidName {
+                    name: entry.name.clone(),
+                    reason: format!("{} names a path, not a skill", path.display()),
+                });
+            }
+        }
+        Ok(manifest)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -95,9 +107,30 @@ impl Manifest {
     }
 }
 
+/// Looser than [`crate::SkillName`] on purpose: a manifest from an older skx
+/// may hold names the spec now rejects, and those must stay removable.
+fn is_single_segment(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', ':', '\0'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_escapes_the_cache_is_rejected_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skx.toml");
+        for name in ["../../victim", "..", "/etc", "a/b", ""] {
+            let mut manifest = Manifest::default();
+            manifest.upsert(sample_entry(name));
+            manifest.save(&path).unwrap();
+            assert!(
+                matches!(Manifest::load(&path), Err(SkillError::InvalidName { .. })),
+                "{name:?} must be rejected"
+            );
+        }
+    }
 
     fn sample_entry(name: &str) -> ManifestEntry {
         ManifestEntry {

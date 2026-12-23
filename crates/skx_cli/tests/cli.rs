@@ -500,3 +500,258 @@ fn syncing_over_a_legacy_layout_rescues_user_files_instead_of_deleting_them() {
         stdout(&output)
     );
 }
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+impl TestEnv {
+    fn skx(&self, args: &[&str]) -> Output {
+        run(&self.workspace, &self.home, args)
+    }
+
+    /// Runs a command that is expected to succeed.
+    fn ok(&self, args: &[&str]) -> String {
+        let output = self.skx(args);
+        assert!(
+            output.status.success(),
+            "skx {args:?} failed: {}{}",
+            stdout(&output),
+            stderr(&output)
+        );
+        stdout(&output)
+    }
+
+    fn add(&self, extra: &[&str]) {
+        let mut args = vec!["add", self.skill_src.to_str().unwrap()];
+        args.extend(extra);
+        self.ok(&args);
+    }
+
+    fn read(&self, relative: &str) -> String {
+        std::fs::read_to_string(self.workspace.join(relative)).unwrap()
+    }
+
+    fn write(&self, relative: &str, contents: &str) {
+        let path = self.workspace.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+}
+
+const CURSOR_RULE: &str = ".cursor/rules/rust-systems-expert.mdc";
+const CACHED: &str = ".skx/skills/rust-systems-expert";
+const LINKED: &str = ".claude/skills/rust-systems-expert";
+
+#[test]
+fn sync_keeps_a_hand_edited_file_until_forced() {
+    let env = setup();
+    env.add(&[]);
+    env.ok(&["sync"]);
+    env.write(CURSOR_RULE, "my edit");
+
+    let output = env.skx(&["sync"]);
+    assert!(
+        !output.status.success(),
+        "a kept file must be visible in CI"
+    );
+    assert!(stderr(&output).contains("edited since skx wrote it"));
+    assert_eq!(env.read(CURSOR_RULE), "my edit");
+
+    // The other targets were still written and are still tracked.
+    let audit = env.ok(&["audit"]);
+    assert!(audit.contains("1 issue(s) found"), "{audit}");
+
+    env.ok(&["sync", "rust-systems-expert", "--force"]);
+    assert!(env.read(CURSOR_RULE).contains("zero-cost"));
+    assert!(env.ok(&["audit"]).contains("Everything in sync"));
+}
+
+#[test]
+fn first_sync_keeps_files_skx_never_wrote() {
+    let env = setup();
+    env.add(&[]);
+    env.write(CURSOR_RULE, "my own rule");
+    env.write(&format!("{LINKED}/SKILL.md"), "my own skill");
+    let servers = r#"{"mcpServers":{"rust-analyzer-mcp":{"command":"mine"}}}"#;
+    env.write(".vscode/mcp.json", servers);
+
+    let output = env.skx(&["sync"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("not written by skx"));
+    assert_eq!(env.read(CURSOR_RULE), "my own rule");
+    assert_eq!(env.read(&format!("{LINKED}/SKILL.md")), "my own skill");
+    assert_eq!(env.read(".vscode/mcp.json"), servers);
+}
+
+#[test]
+fn adding_a_skill_through_its_own_link_leaves_it_intact() {
+    let env = setup();
+    std::fs::create_dir_all(env.skill_src.join("scripts")).unwrap();
+    std::fs::write(env.skill_src.join("scripts/run.sh"), "echo hi").unwrap();
+    env.add(&[]);
+    env.ok(&["sync"]);
+
+    for source in [LINKED, CACHED] {
+        let output = env.skx(&["add", source]);
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains("already skx's installed copy"));
+    }
+    assert_eq!(env.read(&format!("{CACHED}/SKILL.md")), SAMPLE_SKILL);
+    assert_eq!(env.read(&format!("{CACHED}/scripts/run.sh")), "echo hi");
+}
+
+/// The source's `SKILL.md` is its own, but its `scripts/` is a link into the
+/// cache, so clearing the cached `scripts/` first would destroy the source.
+#[cfg(unix)]
+#[test]
+fn adding_from_a_source_that_links_into_the_cache_keeps_the_linked_files() {
+    let env = setup();
+    std::fs::create_dir_all(env.skill_src.join("scripts")).unwrap();
+    std::fs::write(env.skill_src.join("scripts/run.sh"), "echo hi").unwrap();
+    env.add(&[]);
+
+    std::fs::remove_dir_all(env.skill_src.join("scripts")).unwrap();
+    std::os::unix::fs::symlink(
+        env.workspace.join(CACHED).join("scripts"),
+        env.skill_src.join("scripts"),
+    )
+    .unwrap();
+    env.add(&[]);
+
+    assert_eq!(env.read(&format!("{CACHED}/scripts/run.sh")), "echo hi");
+    let leftovers = std::fs::read_dir(env.workspace.join(".skx/skills")).unwrap();
+    assert_eq!(leftovers.count(), 1, "staging must be cleaned up");
+}
+
+#[test]
+fn a_manifest_name_cannot_reach_outside_the_cache() {
+    let env = setup();
+    let victim = env.workspace.parent().unwrap().join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::create_dir_all(env.workspace.join(".skx/skills")).unwrap();
+    env.write(
+        "skx.toml",
+        "[[skills]]\nname = \"../../../victim\"\nsource = \"x\"\nscope = \"local\"\nversion = \"1\"\n",
+    );
+
+    for args in [
+        &["remove", "../../../victim"][..],
+        &["remove", "../../../victim", "--global"],
+        &["sync"],
+    ] {
+        assert!(!env.skx(args).status.success(), "{args:?}");
+    }
+    assert!(victim.is_dir());
+}
+
+#[test]
+fn removing_a_global_skill_leaves_other_workspaces_working() {
+    let env = setup();
+    let other = env.workspace.parent().unwrap().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let in_other = |args: &[&str]| run(&other, &env.home, args);
+
+    env.add(&["--global"]);
+    env.ok(&["sync"]);
+    in_other(&["add", env.skill_src.to_str().unwrap(), "--global"]);
+    assert!(in_other(&["sync"]).status.success());
+
+    let text = env.ok(&["remove", "rust-systems-expert"]);
+    assert!(text.contains("--global"), "{text}");
+    assert!(env.ok(&["list"]).contains("No skills installed"));
+    assert!(in_other(&["sync"]).status.success());
+    assert!(stdout(&in_other(&["audit"])).contains("Everything in sync"));
+
+    // Deleting everywhere works even though this workspace no longer has a
+    // record of the links, and the other one then says what's wrong.
+    env.ok(&["remove", "rust-systems-expert", "--global"]);
+    let link = env.home.join(LINKED);
+    assert!(link.symlink_metadata().is_err(), "no dangling link");
+    assert!(
+        !env.home
+            .join(".config/skx/skills/rust-systems-expert")
+            .exists()
+    );
+    assert!(!in_other(&["sync"]).status.success());
+}
+
+#[test]
+fn remove_keeps_a_hand_edited_file_until_forced() {
+    let env = setup();
+    env.add(&[]);
+    env.ok(&["sync"]);
+    env.write(CURSOR_RULE, "my edit");
+    assert!(env.ok(&["remove", "rust-systems-expert"]).contains("kept"));
+    assert_eq!(env.read(CURSOR_RULE), "my edit");
+    assert!(!env.workspace.join(LINKED).exists());
+
+    let env = setup();
+    env.add(&[]);
+    env.ok(&["sync"]);
+    env.write(CURSOR_RULE, "my edit");
+    env.ok(&["remove", "rust-systems-expert", "--force"]);
+    assert!(!env.workspace.join(CURSOR_RULE).exists());
+}
+
+/// VS Code allows comments in `mcp.json`; skx can't parse them. That used to
+/// abort the run before state was saved, orphaning everything written so far.
+#[test]
+fn one_unreadable_file_does_not_orphan_the_rest() {
+    let env = setup();
+    env.add(&[]);
+    env.ok(&["sync"]);
+    let commented = "{\n  // mine\n  \"servers\": {}\n}";
+    env.write(".vscode/mcp.json", commented);
+    std::fs::remove_file(env.workspace.join(".skx/state.toml")).unwrap();
+
+    assert!(!env.skx(&["sync"]).status.success());
+    assert_eq!(env.read(".vscode/mcp.json"), commented);
+    let audit = env.skx(&["audit"]);
+    assert!(
+        !stdout(&audit).contains("claude_code"),
+        "{}",
+        stdout(&audit)
+    );
+
+    env.ok(&["remove", "rust-systems-expert"]);
+    assert!(!env.workspace.join(LINKED).exists());
+    assert!(!env.workspace.join(CURSOR_RULE).exists());
+}
+
+#[test]
+fn re_exporting_drops_files_deleted_upstream() {
+    let env = setup();
+    let old = env.skill_src.join("scripts/old.sh");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, "old").unwrap();
+    std::fs::write(env.skill_src.join("scripts/run.sh"), "run").unwrap();
+    env.add(&[]);
+    env.ok(&["export"]);
+
+    std::fs::remove_file(&old).unwrap();
+    env.add(&[]);
+    env.ok(&["export"]);
+
+    for skill in [CACHED.to_string(), format!("skx-export/{LINKED}")] {
+        let scripts = env.workspace.join(skill).join("scripts");
+        assert!(scripts.join("run.sh").is_file());
+        assert!(!scripts.join("old.sh").exists(), "{}", scripts.display());
+    }
+}
+
+#[test]
+fn exporting_into_an_existing_repo_keeps_its_files() {
+    let env = setup();
+    env.add(&[]);
+    env.write("repo/.cursor/rules/rust-systems-expert.mdc", "team rule");
+    env.write(&format!("repo/{LINKED}/NOTES.md"), "team notes");
+
+    let output = env.skx(&["export", "--out", "repo"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        env.read("repo/.cursor/rules/rust-systems-expert.mdc"),
+        "team rule"
+    );
+    assert_eq!(env.read(&format!("repo/{LINKED}/NOTES.md")), "team notes");
+}

@@ -68,7 +68,9 @@ cargo run -p skx_tui --example screenshot -- 120 34 "?"   # with the help overla
 and discovery, and knows nothing about any particular agent. `skx_adapters`
 holds one compilation target per agent and is where per-target config in
 `frontmatter.targets` is finally interpreted — core keeps that map
-deliberately opaque so adding an agent never touches core. `skx_tui` is the
+deliberately opaque so adding an agent never touches core. Its `engine`
+module is the only code that syncs or removes artifacts; the CLI and TUI both
+call it, so its rule against overwriting user files holds everywhere. `skx_tui` is the
 cockpit: a testable `App` data model with a separate pure rendering layer.
 `skx_cli` is thin orchestration over the other three.
 

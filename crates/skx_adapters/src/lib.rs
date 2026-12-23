@@ -16,6 +16,7 @@ mod antigravity;
 mod claude_code;
 mod copilot;
 mod cursor;
+pub mod engine;
 mod mcp;
 
 pub use antigravity::AntigravityAdapter;
