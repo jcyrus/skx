@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::cache::cache_dir;
+use crate::error::SkillError;
 use crate::manifest::Manifest;
 use crate::model::Scope;
 use crate::model::Skill;
@@ -28,9 +29,9 @@ use crate::parser::{discover_skills, load_skill};
 pub enum FoundIn {
     ClaudeCode,
     Antigravity,
-    /// Found via an explicitly-passed extra root that isn't a recognized
-    /// agent skills directory — e.g. a `SKILL.md` sitting loose in some
-    /// other layout. Nothing to infer a target from.
+    /// Found somewhere no one agent owns: an explicitly-passed extra root,
+    /// or `~/.agents/skills`, which several agents share. Nothing to infer
+    /// a target from.
     Other,
 }
 
@@ -49,11 +50,13 @@ impl FoundIn {
     }
 }
 
-fn classify_found_in(path: &Path) -> FoundIn {
+fn classify_found_in(path: &Path, home: &Path) -> FoundIn {
     let Some(agent_dir) = path.parent().and_then(Path::parent) else {
         return FoundIn::Other;
     };
-    if agent_dir.ends_with(".claude/skills") {
+    if agent_dir == home.join(".agents/skills") {
+        FoundIn::Other
+    } else if agent_dir.ends_with(".claude/skills") {
         FoundIn::ClaudeCode
     } else if agent_dir.ends_with(".agents/skills") || agent_dir.ends_with(".gemini/config/skills")
     {
@@ -68,7 +71,7 @@ fn classify_found_in(path: &Path) -> FoundIn {
 pub struct DiscoveredSkill {
     pub path: PathBuf,
     /// Global if found under a known global directory (`~/.claude/skills`,
-    /// `~/.gemini/config/skills`) or an explicitly-passed extra root;
+    /// `~/.gemini/config/skills`, `~/.agents/skills`) or an explicitly-passed extra root;
     /// Local if found under the current workspace's own `.claude/skills`
     /// or `.agents/skills`. This is a hint for where to register the
     /// import, not a guarantee — a reviewer can still override it.
@@ -78,6 +81,16 @@ pub struct DiscoveredSkill {
     /// [`FoundIn::default_target_key`].
     pub found_in: FoundIn,
     pub skill: Skill,
+}
+
+/// Everything a scan turned up.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub found: Vec<DiscoveredSkill>,
+    /// `SKILL.md` files that couldn't be parsed. Reported rather than
+    /// dropped: a skill silently missing from the list looks like a bug in
+    /// skx, not in the file.
+    pub unreadable: Vec<SkillError>,
 }
 
 /// Scans the well-known skill directories (global caches plus this
@@ -94,15 +107,23 @@ pub fn scan_for_unmanaged_skills(
     root: &Path,
     home: &Path,
     extra_roots: &[PathBuf],
-) -> Vec<DiscoveredSkill> {
-    let mut roots: Vec<(PathBuf, Scope)> = vec![
+) -> Scan {
+    let agent_roots = [
+        // Last of the global ones: a skill also linked into a specific
+        // agent should be found there, where its target can be inferred.
         (home.join(".claude/skills"), Scope::Global),
         (home.join(".gemini/config/skills"), Scope::Global),
+        (home.join(".agents/skills"), Scope::Global),
         (root.join(".claude/skills"), Scope::Local),
         (root.join(".agents/skills"), Scope::Local),
     ];
+    let mut candidates: Vec<(PathBuf, Scope)> = Vec::new();
+    for (dir, scope) in agent_roots {
+        candidates.extend(skills_in(&dir).into_iter().map(|path| (path, scope)));
+    }
     for extra in extra_roots {
-        roots.push((extra.clone(), Scope::Local));
+        let paths = discover_skills(extra).unwrap_or_default();
+        candidates.extend(paths.into_iter().map(|path| (path, Scope::Local)));
     }
 
     let skx_caches = [
@@ -112,40 +133,58 @@ pub fn scan_for_unmanaged_skills(
     .map(|p| p.canonicalize().unwrap_or(p));
 
     let mut seen = std::collections::HashSet::new();
-    let mut found = Vec::new();
+    let mut scan = Scan::default();
 
-    for (dir, scope_hint) in roots {
-        if !dir.is_dir() {
-            continue;
+    for (path, scope_hint) in candidates {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if !seen.insert(canonical.clone()) {
+            continue; // already found via another root
         }
-        let Ok(paths) = discover_skills(&dir) else {
-            continue;
+        if skx_caches.iter().any(|cache| canonical.starts_with(cache)) {
+            continue; // already skx-managed (symlinked into our own cache)
+        }
+        let skill = match load_skill(&path) {
+            Ok(skill) => skill,
+            Err(error) => {
+                scan.unreadable.push(error);
+                continue;
+            }
         };
-        for path in paths {
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-            if !seen.insert(canonical.clone()) {
-                continue; // already found via another root
-            }
-            if skx_caches.iter().any(|cache| canonical.starts_with(cache)) {
-                continue; // already skx-managed (symlinked into our own cache)
-            }
-            let Ok(skill) = load_skill(&path) else {
-                continue; // unparseable — not our job to fix it here
-            };
-            if manifest.get(skill.frontmatter.name.as_str()).is_some() {
-                continue; // already registered
-            }
-            let found_in = classify_found_in(&path);
-            found.push(DiscoveredSkill {
-                path,
-                scope_hint,
-                found_in,
-                skill,
-            });
+        if manifest.get(skill.frontmatter.name.as_str()).is_some() {
+            continue; // already registered
         }
+        let found_in = classify_found_in(&path, home);
+        scan.found.push(DiscoveredSkill {
+            path,
+            scope_hint,
+            found_in,
+            skill,
+        });
     }
 
-    found
+    scan
+}
+
+/// The skills an agent would load from its skills directory: each entry,
+/// directory or link to one, that holds a `SKILL.md`. An entry without one
+/// is searched, since some layouts group skills by category; one with it is
+/// not, since anything nested is that skill's own content.
+fn skills_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    entries.sort();
+    let mut skills = Vec::new();
+    for entry in entries.into_iter().filter(|entry| entry.is_dir()) {
+        let skill_md = entry.join("SKILL.md");
+        if skill_md.is_file() {
+            skills.push(skill_md);
+        } else {
+            skills.extend(discover_skills(&entry).unwrap_or_default());
+        }
+    }
+    skills
 }
 
 /// Groups `candidates` by skill name, preserving discovery order within
@@ -230,7 +269,7 @@ mod tests {
             "1.0.0",
         );
 
-        let found = scan_for_unmanaged_skills(&Manifest::default(), &fx.root, &fx.home, &[]);
+        let found = scan_for_unmanaged_skills(&Manifest::default(), &fx.root, &fx.home, &[]).found;
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].skill.frontmatter.name, "old-skill");
         assert_eq!(found[0].scope_hint, Scope::Local);
@@ -246,10 +285,56 @@ mod tests {
             "1.0.0",
         );
 
-        let found = scan_for_unmanaged_skills(&Manifest::default(), &fx.root, &fx.home, &[]);
+        let found = scan_for_unmanaged_skills(&Manifest::default(), &fx.root, &fx.home, &[]).found;
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].scope_hint, Scope::Global);
         assert_eq!(found[0].found_in, FoundIn::ClaudeCode);
+    }
+
+    /// How `npx skills` and similar lay things out: one shared copy, linked
+    /// into each agent.
+    #[cfg(unix)]
+    #[test]
+    fn finds_shared_skills_once_and_through_the_agent_that_links_them() {
+        let fx = fixture();
+        for name in ["linked", "unlinked"] {
+            write_skill(
+                &fx.home.join(format!(".agents/skills/{name}/SKILL.md")),
+                name,
+                "1.0.0",
+            );
+        }
+        std::fs::create_dir_all(fx.home.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink(
+            fx.home.join(".agents/skills/linked"),
+            fx.home.join(".claude/skills/linked"),
+        )
+        .unwrap();
+
+        let found = scan_for_unmanaged_skills(&Manifest::default(), &fx.root, &fx.home, &[]).found;
+        let summary: Vec<_> = found
+            .iter()
+            .map(|s| (s.skill.frontmatter.name.as_str(), s.found_in))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("linked", FoundIn::ClaudeCode),
+                ("unlinked", FoundIn::Other)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_skill_is_reported_not_dropped() {
+        let fx = fixture();
+        let path = fx.root.join(".claude/skills/bad/SKILL.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "no frontmatter").unwrap();
+
+        let scan = scan_for_unmanaged_skills(&Manifest::default(), &fx.root, &fx.home, &[]);
+        assert!(scan.found.is_empty());
+        assert_eq!(scan.unreadable.len(), 1);
     }
 
     #[test]
@@ -261,7 +346,7 @@ mod tests {
             "1.0.0",
         );
 
-        let found = scan_for_unmanaged_skills(&Manifest::default(), &fx.root, &fx.home, &[]);
+        let found = scan_for_unmanaged_skills(&Manifest::default(), &fx.root, &fx.home, &[]).found;
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].found_in, FoundIn::Antigravity);
     }
@@ -281,7 +366,8 @@ mod tests {
             &fx.root,
             &fx.home,
             std::slice::from_ref(&elsewhere.path().to_path_buf()),
-        );
+        )
+        .found;
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].found_in, FoundIn::Other);
         assert_eq!(found[0].found_in.default_target_key(), None);
@@ -298,7 +384,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&cache_file, &link_path).unwrap();
 
-        let found = scan_for_unmanaged_skills(&Manifest::default(), &fx.root, &fx.home, &[]);
+        let found = scan_for_unmanaged_skills(&Manifest::default(), &fx.root, &fx.home, &[]).found;
         assert!(found.is_empty(), "found: {found:?}");
     }
 
@@ -319,7 +405,7 @@ mod tests {
             version: "1.0.0".to_string(),
         });
 
-        let found = scan_for_unmanaged_skills(&manifest, &fx.root, &fx.home, &[]);
+        let found = scan_for_unmanaged_skills(&manifest, &fx.root, &fx.home, &[]).found;
         assert!(found.is_empty(), "found: {found:?}");
     }
 
@@ -340,7 +426,8 @@ mod tests {
             &fx.root,
             &fx.home,
             &[elsewhere.path().to_path_buf()],
-        );
+        )
+        .found;
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].skill.frontmatter.name, "far-away");
     }
@@ -358,7 +445,8 @@ mod tests {
             &fx.root,
             &fx.home,
             std::slice::from_ref(&fx.root),
-        );
+        )
+        .found;
         assert_eq!(found.len(), 1);
     }
 

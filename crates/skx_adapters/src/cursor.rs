@@ -14,6 +14,9 @@ struct CursorCfg {
 #[derive(Debug, Serialize)]
 struct CursorFrontmatter {
     description: String,
+    /// Omitted when empty: Cursor then reads the description and decides
+    /// for itself, the same way it treats a native skill.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     globs: Vec<String>,
     #[serde(rename = "alwaysApply")]
     always_apply: bool,
@@ -50,14 +53,6 @@ impl SkillAdapter for CursorAdapter {
             Some(glob) => vec![glob],
             None => skill.frontmatter.triggers.clone(),
         };
-        if globs.is_empty() {
-            return Err(AdapterError::Unsupported {
-                target: self.target_name(),
-                skill: skill.frontmatter.name.to_string(),
-                reason: "no cursor glob override and no canonical triggers to translate"
-                    .to_string(),
-            });
-        }
 
         let frontmatter = CursorFrontmatter {
             description: skill.frontmatter.description.clone(),
@@ -151,9 +146,13 @@ mod tests {
     }
 
     #[test]
-    fn errors_when_no_glob_and_no_triggers() {
+    fn without_globs_the_rule_is_left_to_its_description() {
         let skill = skill_with("  cursor: {}\n", "");
-        let err = CursorAdapter.compile(&skill, &ctx()).unwrap_err();
-        assert!(matches!(err, AdapterError::Unsupported { .. }));
+        let output = CursorAdapter.compile(&skill, &ctx()).unwrap();
+        let Artifact::OwnedFile { contents, .. } = &output.artifacts[0] else {
+            panic!("expected an OwnedFile artifact");
+        };
+        assert!(contents.contains("description: d"));
+        assert!(!contents.contains("globs"), "contents: {contents}");
     }
 }

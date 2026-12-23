@@ -369,10 +369,20 @@ fn dir_is_replaceable(path: &Path, source: &Path, strategy: LinkStrategy) -> Res
             });
         }
     };
-    if metadata.file_type().is_symlink() {
-        return Ok(is_cache_link(path, source));
+    let is_link = metadata.file_type().is_symlink();
+    if is_link && is_cache_link(path, source) {
+        return Ok(true);
     }
-    if !metadata.is_dir() {
+    // Skill managers commonly keep skills in `~/.agents/skills` and link
+    // them into each agent. Once such a skill is imported, swapping that
+    // link for ours loses nothing: the original stays where it points.
+    if is_link && strategy != LinkStrategy::Symlink {
+        return Ok(false);
+    }
+    if !path.is_dir() {
+        return Ok(false);
+    }
+    if is_link && !same_content(&path.join("SKILL.md"), &source.join("SKILL.md")) {
         return Ok(false);
     }
     if is_cache_itself(path, source) {
@@ -389,10 +399,17 @@ fn dir_is_replaceable(path: &Path, source: &Path, strategy: LinkStrategy) -> Res
         }
         let relative = entry.path().strip_prefix(path).unwrap_or(entry.path());
         let cached = source.join(relative);
-        let safe = if entry.file_type().is_symlink() {
-            // An older skx linked `SKILL.md` alone; those links are ours.
+        let safe = if is_link && cached.symlink_metadata().is_err() {
+            true // still at the link's target
+        } else if entry.file_type().is_symlink() {
+            // An older skx linked `SKILL.md` alone; those links are ours. A
+            // link within the skill is checked where its target really is.
             std::fs::read_link(entry.path()).is_ok_and(|target| target == cached)
                 || same_file(entry.path(), &cached)
+                || matches!(
+                    (entry.path().canonicalize(), path.canonicalize()),
+                    (Ok(target), Ok(root)) if target.starts_with(&root)
+                )
         } else if cached.symlink_metadata().is_err() {
             // Linking adopts files the cache lacks. Exporting has nowhere
             // to rescue them to.
