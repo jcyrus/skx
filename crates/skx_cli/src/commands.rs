@@ -14,9 +14,9 @@ use skx_adapters::engine::{
 use skx_adapters::{AdapterError, KNOWN_TARGET_IDS};
 use skx_core::{
     Change, CompileCtx, Contents, DriftStatus, GitOrigin, LinkStrategy, Manifest, ManifestEntry,
-    RemoteSource, Scope, Skill, SkillName, StateFile, artifact_kind_and_sub_key, default_pick,
-    group_by_name, manifest_path, printable, scan_for_unmanaged_skills, state_path,
-    unknown_targets,
+    Record, RemoteSource, Scope, Skill, SkillName, StateFile, artifact_kind_and_sub_key,
+    default_pick, fingerprint, group_by_name, manifest_path, printable, scan_for_unmanaged_skills,
+    state_path, unknown_targets,
 };
 
 /// `println!`, except that a reader who has seen enough (`skx list | head`)
@@ -28,7 +28,9 @@ macro_rules! say {
     }};
 }
 
+mod replace;
 mod update;
+use update::Staged;
 pub use update::update;
 
 /// Whether everything asked for is as it should be. `false` is an answer,
@@ -173,6 +175,8 @@ pub struct AddRequest {
     /// Which skills to install from a source holding several.
     pub skills: Vec<String>,
     pub all: bool,
+    /// Replace files of an installed skill that the user edited.
+    pub force: bool,
 }
 
 pub fn add(root: &Path, home: &Path, request: &AddRequest) -> Outcome {
@@ -187,7 +191,9 @@ pub fn add(root: &Path, home: &Path, request: &AddRequest) -> Outcome {
         home,
         scope,
         agents,
+        force: request.force,
     };
+    let mut complete = true;
 
     let Some(remote) = RemoteSource::parse(&request.source) else {
         if request.reference.is_some() {
@@ -204,9 +210,9 @@ pub fn add(root: &Path, home: &Path, request: &AddRequest) -> Outcome {
                 _ => request.source.clone(),
             };
             target.check_replaceable(&skill_md, &source, false)?;
-            target.install(&skill_md, source, None)?;
+            complete &= target.install(&skill_md, source, None)?;
         }
-        return Ok(true);
+        return Ok(complete);
     };
 
     let mut remote = remote?;
@@ -261,9 +267,9 @@ pub fn add(root: &Path, home: &Path, request: &AddRequest) -> Outcome {
             reference: remote.reference.clone(),
             path: (!path.is_empty()).then_some(path),
         };
-        target.install(&skill_md, remote.url.clone(), Some(origin))?;
+        complete &= target.install(&skill_md, remote.url.clone(), Some(origin))?;
     }
-    Ok(true)
+    Ok(complete)
 }
 
 fn slashed(path: &Path) -> String {
@@ -398,24 +404,6 @@ fn choose_skills(base: &Path, request: &AddRequest) -> Result<Vec<PathBuf>> {
     Ok(chosen)
 }
 
-/// Every file under `dir` with a hash of its content.
-fn fingerprint(dir: &Path) -> BTreeMap<String, String> {
-    fn walk(dir: &Path, base: &Path, into: &mut BTreeMap<String, String>) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                walk(&path, base, into);
-            } else if let Ok(bytes) = std::fs::read(&path) {
-                let name = slashed(path.strip_prefix(base).unwrap_or(&path));
-                into.insert(name, skx_core::hash_content(&bytes));
-            }
-        }
-    }
-    let mut files = BTreeMap::new();
-    walk(dir, dir, &mut files);
-    files
-}
-
 /// Says which files an update changed. Agents a skill is linked into read
 /// the new version straight away, so this is the moment to look.
 fn report_changes(name: &str, before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) {
@@ -460,6 +448,7 @@ struct Destination<'a> {
     home: &'a Path,
     scope: Scope,
     agents: Vec<&'static str>,
+    force: bool,
 }
 
 impl Destination<'_> {
@@ -490,7 +479,28 @@ impl Destination<'_> {
         Ok(())
     }
 
-    fn install(&self, skill_md: &Path, source: String, git: Option<GitOrigin>) -> Result<()> {
+    /// The agents to compile `new` for, over the `installed` copy.
+    fn targets(
+        &self,
+        new: &Skill,
+        installed: Option<&Skill>,
+        base: Option<&Record>,
+    ) -> BTreeMap<String, serde_yaml::Value> {
+        // A choice made in the TUI, or with `--agent`, outlives an update.
+        // The author's is followed for as long as the user hasn't made one.
+        if self.agents.is_empty()
+            && !self.force
+            && let (Some(installed), Some(base)) = (installed, base)
+            && skx_core::hash_targets(installed) != base.targets
+        {
+            return installed.frontmatter.targets.clone();
+        }
+        choose_targets(new, installed, &self.agents)
+    }
+
+    /// Returns whether it was installed, rather than held back to keep the
+    /// user's edits.
+    fn install(&self, skill_md: &Path, source: String, git: Option<GitOrigin>) -> Result<bool> {
         let mut skill = skx_core::load_skill(skill_md)
             .with_context(|| format!("no usable SKILL.md found at {}", skill_md.display()))?;
         let name = skill.frontmatter.name.to_string();
@@ -506,20 +516,6 @@ impl Destination<'_> {
             bail!("{source} is already skx's installed copy of {name}; nothing to add");
         }
 
-        let installed = skx_core::load_skill(&dest).ok();
-        let before = fingerprint(&dest_dir);
-        let targets = choose_targets(&skill, installed.as_ref(), &self.agents);
-        let rendered = if targets == skill.frontmatter.targets {
-            None
-        } else {
-            if self.agents.is_empty() {
-                let kept: Vec<&str> = targets.keys().map(String::as_str).collect();
-                say!("Kept the installed copy's targets: {}", kept.join(", "));
-            }
-            skill.frontmatter.targets = targets;
-            Some(skx_core::render_skill(&skill)?)
-        };
-
         // Given a file rather than a directory, only trust its surroundings
         // to be the skill if the directory is named for it, as the spec
         // requires.
@@ -534,7 +530,59 @@ impl Destination<'_> {
         } else {
             Contents::SpecDirectories
         };
-        let copied = skx_core::install_skill(skill_md, rendered.as_deref(), &dest_dir, contents)?;
+        let path = manifest_path(self.root);
+        let mut manifest = Manifest::load(&path)?;
+
+        // Copied elsewhere first: the source may reach into the installed
+        // copy through a link.
+        let staged = Staged::new(skill_md, contents)?;
+        let installed = skx_core::load_skill(&dest).ok();
+        let before = fingerprint(&dest_dir);
+        let base = if dest_dir.exists() {
+            Record::load(&dest_dir)
+                .or_else(|| manifest.get(&name).and_then(update::installed_version))
+        } else {
+            None
+        };
+        let mut plan = replace::plan(base.as_ref(), &staged, &dest_dir, contents, self.force);
+        if !plan.conflicts.is_empty() && !self.force {
+            say!("{name} was not replaced, to keep your changes to:");
+            for file in &plan.conflicts {
+                say!("  {}", printable(file));
+            }
+            if base.is_none() {
+                say!(
+                    "It was installed before skx kept a record of that, so these may only be \
+                     changes in the source."
+                );
+            }
+            say!("Add it again with `--force` to replace your version.");
+            return Ok(false);
+        }
+
+        let targets = self.targets(&skill, installed.as_ref(), base.as_ref());
+        if self.agents.is_empty() && targets != skill.frontmatter.targets {
+            let kept: Vec<&str> = targets.keys().map(String::as_str).collect();
+            say!("Kept the installed copy's targets: {}", kept.join(", "));
+        }
+        let writes_skill = plan.changes.contains_key("SKILL.md");
+        if let Some(installed) = &installed
+            && !writes_skill
+        {
+            // It's the user's text that stays, whoever it's compiled for.
+            skill = installed.clone();
+        }
+        if targets != skill.frontmatter.targets {
+            skill.frontmatter.targets = targets;
+            std::fs::write(staged.dir.join("SKILL.md"), skx_core::render_skill(&skill)?)?;
+            plan.changes
+                .entry("SKILL.md".to_string())
+                .or_insert("changed");
+        }
+        update::apply(&plan.changes, &staged.dir, &dest_dir)?;
+        staged.record.save(&dest_dir)?;
+
+        let copied = &staged.copied;
         if !copied.bundled.is_empty() {
             say!("Bundled: {}", printable(&copied.bundled.join(", ")));
         }
@@ -546,9 +594,6 @@ impl Destination<'_> {
         }
 
         let version = skill.frontmatter.effective_version().to_string();
-        let path = manifest_path(self.root);
-        let mut manifest = Manifest::load(&path)?;
-        let previous = manifest.get(&name).cloned();
         manifest.upsert(ManifestEntry {
             name: name.clone(),
             source: source.clone(),
@@ -557,7 +602,6 @@ impl Destination<'_> {
             git: git.clone(),
         });
         manifest.save(&path)?;
-        let kept = update::clear_leftovers(&dest_dir, &copied.leftovers, previous.as_ref())?;
 
         let at = git
             .as_ref()
@@ -580,11 +624,14 @@ impl Destination<'_> {
                 );
             }
         }
-        if !kept.is_empty() {
+        if !plan.kept.is_empty() {
+            say!("Kept your changes to {}", printable(&plan.kept.join(", ")));
+        }
+        if !plan.leftovers.is_empty() {
             say!(
                 "Kept {} in the installed copy, though the source doesn't have it. Delete \
                  what you don't need from {}",
-                printable(&kept.join(", ")),
+                printable(&plan.leftovers.join(", ")),
                 dest_dir.display()
             );
         }
@@ -613,7 +660,7 @@ impl Destination<'_> {
         } else {
             say!("Run `skx sync` to compile it into your agent configs.");
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1170,6 +1217,7 @@ pub fn remove(root: &Path, home: &Path, name: &str, global: bool, force: bool) -
 
     if cache_dir.exists() {
         std::fs::remove_dir_all(&cache_dir)?;
+        Record::delete(&cache_dir);
     }
     manifest.remove(name);
     manifest.save(&path)?;

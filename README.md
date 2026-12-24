@@ -114,7 +114,7 @@ skx update pdf                # or just one
 - Look before you update: agents that link to a skill, like Claude Code, read the new version at once. Cursor and Copilot get it at the next `skx sync`.
 - If you and the repository both changed a file, skx leaves that skill alone and exits with 1. `--force` takes the repository's version. Other edits, files you added, and your choice of agents are kept.
 - A skill follows the branch or tag it came from. One installed with `--ref <commit hash>` stays there.
-- Running `skx add` again also gets the newest version, but replaces files you edited. Use `skx update` to keep them.
+- Running `skx add` again also gets the newest version, with the same protection for your edits. That is how to update a skill from a local path.
 
 ### 3. Compile it into your agent configs
 
@@ -282,7 +282,7 @@ aside, or run `skx sync <name> --force` to replace it.
 
 | Command             | Alias    | Description                                                                    |
 | ------------------- | -------- | ------------------------------------------------------------------------------ |
-| `skx add <source>`   | `skx a`  | Install skills from a Git repository or a local path. `--skill` or `--all` chooses among several, and `--ref` picks a branch, tag or commit. `--agent claude_code,cursor` compiles it for exactly those agents, whatever it declares. `-g`/`--global` installs into the shared cache instead of this workspace. |
+| `skx add <source>`   | `skx a`  | Install skills from a Git repository or a local path. `--skill` or `--all` chooses among several, and `--ref` picks a branch, tag or commit. `--agent claude_code,cursor` compiles it for exactly those agents, whatever it declares. `-g`/`--global` installs into the shared cache instead of this workspace. Adding a skill again updates it, and keeps files you edited unless you pass `--force`. |
 | `skx update [name…]` | `skx up` | Update skills installed from Git (all by default) to the newest version of their branch or tag. `--dry-run` previews, `--diff` shows the changed lines, and files you edited are kept unless you pass `--force`. |
 | `skx remove <name>` | `skx rm` | Unlink every artifact the skill produced, strip it from shared files, and remove it from the cache and manifest. A global skill is only deregistered from this workspace; add `-g`/`--global` to delete it everywhere. Hand-edited files are kept unless you pass `--force`. |
 | `skx discover [path…]` | —     | Report skills on disk that skx doesn't manage yet, including linked ones and `~/.agents/skills`, plus any it can't parse. Import them with `d` in `skx tui`. |
