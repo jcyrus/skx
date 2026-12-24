@@ -132,7 +132,7 @@ skx
 ```
 
 ```
- skx  v0.2.0   ~/Projects/opensource/skx
+ skx  v0.3.0   ~/Projects/opensource/skx
  ██████████████ 100%  │  53 skills  ·  171k tokens  ·  55 synced
 ╭ Skills 53 ─────────────────────────────────────────────────────────────────────╮
 │    NAME                    AUTHOR         VER      TOKENS         AG CL CU CP MC│
