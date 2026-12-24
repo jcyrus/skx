@@ -1,0 +1,32 @@
+name: Homebrew
+
+# Publishing a release tells jcyrus/homebrew-tap to update its formula.
+#
+# Separate from release.yml because that only creates a draft, and Homebrew
+# can't download from a draft.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  update-formula:
+    name: Update the formula
+    # Homebrew users should only be offered finished versions.
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask the tap to update
+        env:
+          GH_TOKEN: ${{ secrets.TAP_UPDATE_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The TAP_UPDATE_TOKEN secret isn't set. Add it, then re-run this job."
+            exit 1
+          fi
+          gh api repos/jcyrus/homebrew-tap/dispatches \
+            -f event_type=update-formula \
+            -f 'client_payload[project]=skx' \
+            -f "client_payload[version]=$TAG"
