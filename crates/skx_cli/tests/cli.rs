@@ -134,7 +134,7 @@ fn sync_then_audit_reports_in_sync() {
             .join(".github/copilot-instructions.md")
             .exists()
     );
-    assert!(env.workspace.join(".vscode/mcp.json").exists());
+    assert!(env.workspace.join(".mcp.json").exists());
 
     let audit_out = run(&env.workspace, &env.home, &["audit"]);
     assert!(
@@ -265,7 +265,7 @@ fn export_writes_real_files_never_symlinks() {
         ".claude/skills/rust-systems-expert/SKILL.md",
         ".cursor/rules/rust-systems-expert.mdc",
         ".github/copilot-instructions.md",
-        ".vscode/mcp.json",
+        ".mcp.json",
     ] {
         let path = export_dir.join(relative);
         assert!(
@@ -574,14 +574,14 @@ fn first_sync_keeps_files_skx_never_wrote() {
     env.write(CURSOR_RULE, "my own rule");
     env.write(&format!("{LINKED}/SKILL.md"), "my own skill");
     let servers = r#"{"mcpServers":{"rust-analyzer-mcp":{"command":"mine"}}}"#;
-    env.write(".vscode/mcp.json", servers);
+    env.write(".mcp.json", servers);
 
     let output = env.skx(&["sync"]);
     assert!(!output.status.success());
     assert!(stderr(&output).contains("not written by skx"));
     assert_eq!(env.read(CURSOR_RULE), "my own rule");
     assert_eq!(env.read(&format!("{LINKED}/SKILL.md")), "my own skill");
-    assert_eq!(env.read(".vscode/mcp.json"), servers);
+    assert_eq!(env.read(".mcp.json"), servers);
 }
 
 #[test]
@@ -694,7 +694,7 @@ fn remove_keeps_a_hand_edited_file_until_forced() {
     assert!(!env.workspace.join(CURSOR_RULE).exists());
 }
 
-/// VS Code allows comments in `mcp.json`; skx can't parse them. That used to
+/// People put comments in `mcp.json`, and skx can't parse them. That used to
 /// abort the run before state was saved, orphaning everything written so far.
 #[test]
 fn one_unreadable_file_does_not_orphan_the_rest() {
@@ -702,11 +702,11 @@ fn one_unreadable_file_does_not_orphan_the_rest() {
     env.add(&[]);
     env.ok(&["sync"]);
     let commented = "{\n  // mine\n  \"servers\": {}\n}";
-    env.write(".vscode/mcp.json", commented);
+    env.write(".mcp.json", commented);
     std::fs::remove_file(env.workspace.join(".skx/state.toml")).unwrap();
 
     assert!(!env.skx(&["sync"]).status.success());
-    assert_eq!(env.read(".vscode/mcp.json"), commented);
+    assert_eq!(env.read(".mcp.json"), commented);
     let audit = env.skx(&["audit"]);
     assert!(
         !stdout(&audit).contains("claude_code"),
@@ -930,14 +930,14 @@ fn an_mcp_server_outlives_one_of_the_skills_that_share_it() {
     // Dropped by one skill, synced on its own.
     skill("ccc", "");
     env.ok(&["sync", "ccc"]);
-    assert!(env.read(".vscode/mcp.json").contains("serve"));
+    assert!(env.read(".mcp.json").contains("serve"));
     // Another is uninstalled.
     env.ok(&["remove", "bbb"]);
-    assert!(env.read(".vscode/mcp.json").contains("serve"));
+    assert!(env.read(".mcp.json").contains("serve"));
     assert!(env.ok(&["audit"]).contains("Everything in sync"));
     // Nobody is left to want it.
     env.ok(&["remove", "aaa"]);
-    assert!(!env.read(".vscode/mcp.json").contains("serve"));
+    assert!(!env.read(".mcp.json").contains("serve"));
 }
 
 #[test]
@@ -983,4 +983,90 @@ fn turning_a_target_off_is_safe_when_directories_are_linked() {
         let enabled = format!(".agents/skills/{NAME}/SKILL.md");
         assert!(env.read(&enabled).contains("zero-cost"), "{points_to}");
     }
+}
+
+/// Earlier versions wrote a `mcpServers` key to `.vscode/mcp.json`, which VS
+/// Code never read there.
+#[test]
+fn upgrading_moves_mcp_servers_out_of_the_old_file() {
+    let env = setup();
+    env.add(&[]);
+    env.ok(&["sync"]);
+    // Put the workspace back as an earlier version left it.
+    let old = "{\"servers\":{\"mine\":{\"command\":\"m\"}},\"mcpServers\":{\"rust-analyzer-mcp\":{\"command\":\"rust-analyzer-mcp\",\"args\":[\"--stdio\"]}}}";
+    env.write(".vscode/mcp.json", old);
+    std::fs::remove_file(env.workspace.join(".mcp.json")).unwrap();
+    let value = r#"{"args":["--stdio"],"command":"rust-analyzer-mcp"}"#;
+    let mut state = skx_core::StateFile::load(&skx_core::state_path(&env.workspace)).unwrap();
+    for record in &mut state.artifacts {
+        if record.target == "mcp" {
+            record.path = record.path.with_file_name(".vscode").join("mcp.json");
+            record.content_hash = skx_core::hash_content(value.as_bytes());
+        }
+    }
+    state.save(&skx_core::state_path(&env.workspace)).unwrap();
+
+    let text = env.ok(&["sync"]);
+
+    assert!(text.contains("'s entry from"), "{text}");
+    let left = env.read(".vscode/mcp.json");
+    assert!(
+        left.contains("mine") && !left.contains("rust-analyzer"),
+        "{left}"
+    );
+    assert!(env.read(".mcp.json").contains("rust-analyzer-mcp"));
+    assert!(env.ok(&["audit"]).contains("Everything in sync"));
+}
+
+#[test]
+fn a_shared_json_file_keeps_its_key_order() {
+    let env = setup();
+    env.write(
+        ".mcp.json",
+        r#"{"zeta":1,"mcpServers":{"mine":{"command":"m"}},"alpha":2}"#,
+    );
+    env.add(&[]);
+    env.ok(&["sync"]);
+    let text = env.read(".mcp.json");
+    let at = |needle: &str| text.find(needle).unwrap();
+    assert!(
+        at("zeta") < at("mine") && at("mine") < at("alpha"),
+        "{text}"
+    );
+}
+
+#[cfg(unix)] // Goose keeps its config elsewhere on Windows.
+#[test]
+fn a_global_skill_configures_goose_without_disturbing_its_config() {
+    let env = setup();
+    let config = env.home.join(".config/goose/config.yaml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let mine = "# my settings\nGOOSE_MODEL: x\nextensions:\n  developer: # keep\n    enabled: true\n    type: builtin\n";
+    std::fs::write(&config, mine).unwrap();
+    let read = || std::fs::read_to_string(&config).unwrap();
+    env.add(&["--global", "--agent", "claude_code"]);
+    env.ok(&["sync"]);
+    assert!(read().starts_with(mine), "{}", read());
+    assert!(read().contains("cmd: rust-analyzer-mcp"));
+
+    // Goose rewrites its file with defaults filled in. That isn't an edit.
+    let normalized = read().replace(
+        "    timeout: 300\n",
+        "    timeout: 300\n    bundled: null\n    available_tools: []\n",
+    );
+    std::fs::write(&config, normalized).unwrap();
+    assert!(env.ok(&["audit"]).contains("Everything in sync"));
+
+    // Turning the extension off in Goose is.
+    let off = read().replace(
+        "name: rust-analyzer-mcp\n    enabled: true",
+        "name: rust-analyzer-mcp\n    enabled: false",
+    );
+    assert_ne!(off, read());
+    std::fs::write(&config, &off).unwrap();
+    assert!(!env.skx(&["sync"]).status.success());
+    assert_eq!(read(), off);
+
+    env.ok(&["remove", NAME, "--global", "--force"]);
+    assert_eq!(read(), mine);
 }

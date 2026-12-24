@@ -44,7 +44,7 @@ fn every_registered_adapter_compiles_the_sample_skill_without_error() {
 }
 
 #[test]
-fn mcp_artifact_merges_into_vscode_config_at_expected_pointer() {
+fn mcp_artifact_merges_into_the_portable_config_at_expected_pointer() {
     let skill = parse_skill(SAMPLE_SKILL, Path::new("SKILL.md")).unwrap();
     let ctx = CompileCtx {
         root: Path::new("/workspace"),
@@ -67,7 +67,7 @@ fn mcp_artifact_merges_into_vscode_config_at_expected_pointer() {
     else {
         panic!("expected a MergeJson artifact");
     };
-    assert_eq!(path, Path::new("/workspace/.vscode/mcp.json"));
+    assert_eq!(path, Path::new("/workspace/.mcp.json"));
     assert_eq!(pointer, "/mcpServers/rust-analyzer-mcp");
     assert_eq!(value["command"], "rust-analyzer-mcp");
 }

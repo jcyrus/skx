@@ -26,7 +26,9 @@ skx_tui = { path = "crates/skx_tui" }
 
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
-serde_json = "1"
+# preserve_order: skx edits JSON files people also edit and commit, so it
+# must not re-sort their keys.
+serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.8"
 sha2 = "0.10"
 walkdir = "2"

@@ -2,7 +2,7 @@
 
 > The universal AI skill manager, cross-agent compiler, and TUI cockpit.
 
-`skx` provides a single source of truth for all your AI agent instructions, context rules, and toolsets. Define your skills once in a canonical format, and `skx` handles compilation, syncing, symlinking, and drift detection across **Google Antigravity**, **Claude Code**, **GitHub Copilot**, **Cursor**, and local **MCP runtimes** (VS Code, Goose).
+`skx` provides a single source of truth for all your AI agent instructions, context rules, and toolsets. Define your skills once in a canonical format, and `skx` handles compilation, syncing, symlinking, and drift detection across **Google Antigravity**, **Claude Code**, **GitHub Copilot**, **Cursor**, and local **MCP runtimes** (VS Code, Claude Code, Goose).
 
 A working Rust implementation — four crates, 90+ tests, zero clippy warnings. See "Architecture Overview" below for the crate layout and "Development" at the end to build it yourself.
 
@@ -15,9 +15,9 @@ A working Rust implementation — four crates, 90+ tests, zero clippy warnings. 
 - **A skill is a directory:** `SKILL.md` plus everything beside it, not only the spec's `scripts/`, `references/` and `assets/`. Hidden files, `node_modules` and similar are left out, as are links leading outside the skill. The rest is cached and linked together, so relative file references in a skill body resolve wherever the skill is synced or exported to.
 - **Sync, Symlinks & Static Export:** Zero-copy symlinks for targets whose format *is* the canonical one (Antigravity, Claude Code) — instant updates, no double-editing. `skx export` compiles everything into standalone static files instead, for committing to a team repo or feeding to CI, where a symlink back into `~/.config/skx` wouldn't survive the trip.
 - **Interactive TUI Cockpit:** Keyboard-driven dashboard (`k9s`/`btop`/`lazygit` style) — a workspace drift-and-token meter across the top, a full-width skill table (author, version, **approximate context cost**, and a per-target status column) above a **markdown-rendered** preview and a live agent matrix. `/` filters, `j`/`k` navigate, `Tab` switches pane, `Space` toggles a target on/off, `s` syncs, `?` shows the key map.
-- **MCP Tool Bundling:** Pair markdown instructions with the Model Context Protocol servers they depend on — `skx` merges each one into the target runtime's `mcp.json` at its own key, never clobbering servers other skills or the user configured directly.
+- **MCP Tool Bundling:** Pair markdown instructions with the Model Context Protocol servers they depend on — `skx` merges each one into the target runtime's config at its own key, never clobbering servers other skills or the user configured directly.
 - **Drift Detection:** `skx audit` fingerprints every artifact it writes and tells apart five states — in sync, never synced, user-modified (edited by hand — never silently overwritten), stale (the skill changed upstream and needs a re-sync), and orphaned (recorded but no longer produced by any installed skill).
-- **Ecosystem Adapters:** Native compilation targets for Antigravity (`agy`), Claude Code, Cursor (`.mdc` rules with translated globs), GitHub Copilot (a marked region inside `copilot-instructions.md`, safe to share with hand-written content), and MCP-capable runtimes (VS Code, Goose).
+- **Ecosystem Adapters:** Native compilation targets for Antigravity (`agy`), Claude Code, Cursor (`.mdc` rules with translated globs), GitHub Copilot (a marked region inside `copilot-instructions.md`, safe to share with hand-written content), and MCP-capable runtimes (VS Code, Claude Code, Goose).
 
 ---
 
@@ -34,8 +34,8 @@ A working Rust implementation — four crates, 90+ tests, zero clippy warnings. 
                                                │
          ▼                  ▼                  ▼                  ▼                  ▼
   [ Antigravity ]    [ Claude Code ]       [ Cursor ]     [ GitHub Copilot ]  [ MCP runtime ]
-  .agents/skills/    .claude/skills/     .cursor/rules/    .github/copilot-   .vscode/mcp.json
-     <name>/            <name>/             <name>.mdc      instructions.md   or goose/mcp.json
+  .agents/skills/    .claude/skills/     .cursor/rules/    .github/copilot-   .mcp.json
+     <name>/            <name>/             <name>.mdc      instructions.md   or Goose config
   (dir symlink)      (dir symlink)         (compiled)      (marked region)     (merged JSON)
 ```
 
@@ -55,7 +55,7 @@ cargo build --release
 ### 1. Initialize `skx` in a project
 
 ```bash
-# Detects existing .claude/, .cursor/, .github/, .agents/, .vscode/mcp.json
+# Detects existing .claude/, .cursor/, .github/, .agents/, .mcp.json
 # folders in the current directory and creates skx.toml
 skx init
 ```
@@ -303,7 +303,7 @@ A skill only compiles to a target if its own frontmatter declares that target's 
 | **Claude Code**      | `~/.claude/skills/`        | `.claude/skills/<name>/`          | Canonical `SKILL.md`, symlinked          |
 | **Cursor**           | `~/.config/cursor/rules/`  | `.cursor/rules/<name>.mdc`        | `.mdc` rule, compiled (`description`/`globs`/`alwaysApply`) |
 | **GitHub Copilot**   | — (workspace only)         | `.github/copilot-instructions.md` | Marked region merged into a shared file  |
-| **MCP runtime**      | `~/.config/goose/mcp.json` | `.vscode/mcp.json`                | One JSON-pointer merge per MCP dependency |
+| **MCP runtime**      | Goose's `config.yaml`, if Goose is set up | `.mcp.json`, read by VS Code (Copilot) and Claude Code | One entry merged per MCP dependency |
 
 Antigravity and Claude Code get a real symlink back to the cached `SKILL.md` — edit the cache once, both stay current, and there's nothing to re-sync until the skill itself changes. Cursor, Copilot, and MCP configs are genuine format translations (or share a file with content you wrote by hand), so those are always written, never linked — `skx sync` re-runs the translation each time, but never over a file you edited directly unless you pass `--force`.
 

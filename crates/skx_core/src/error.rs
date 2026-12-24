@@ -79,6 +79,19 @@ pub enum SkillError {
         source: serde_json::Error,
     },
 
+    #[error("failed to parse YAML config {path}: {source}")]
+    InvalidYaml {
+        path: PathBuf,
+        #[source]
+        source: serde_yaml::Error,
+    },
+
+    #[error(
+        "{path} is laid out in a way skx can't edit without risking the rest of it; \
+         left unchanged"
+    )]
+    UneditableYaml { path: PathBuf },
+
     #[error("failed to serialize JSON config: {source}")]
     SerializeJson {
         #[source]

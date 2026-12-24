@@ -31,6 +31,9 @@ pub fn artifact_kind_and_sub_key(artifact: &Artifact) -> (ArtifactKind, Option<S
         Artifact::OwnedFile { .. } => (ArtifactKind::OwnedFile, None),
         Artifact::Region { marker, .. } => (ArtifactKind::Region, Some(marker.clone())),
         Artifact::MergeJson { pointer, .. } => (ArtifactKind::MergeJson, Some(pointer.clone())),
+        Artifact::MergeYaml { section, key, .. } => {
+            (ArtifactKind::MergeYaml, Some(format!("{section}/{key}")))
+        }
         Artifact::OwnedDir { .. } => (ArtifactKind::OwnedDir, None),
     }
 }
@@ -46,6 +49,8 @@ pub enum ArtifactKind {
     Region,
     /// skx owns specific keys inside a structured config the user also edits.
     MergeJson,
+    /// skx owns one entry inside a YAML config the user also edits.
+    MergeYaml,
     /// skx owns a whole skill directory, mirrored from the cache.
     OwnedDir,
 }
@@ -56,8 +61,8 @@ pub struct ArtifactRecord {
     pub path: PathBuf,
     /// Disambiguates artifacts that share `path`: the JSON pointer for
     /// `MergeJson` (one skill can merge several MCP dependencies into the
-    /// same `mcp.json`, each at its own pointer) or the region marker for
-    /// `Region`. `None` for `OwnedFile`, where `path` alone is already
+    /// same `.mcp.json`, each at its own pointer), `section/key` for
+    /// `MergeYaml`, or the region marker for `Region`. `None` for `OwnedFile`, where `path` alone is already
     /// unique. Records are keyed by `(path, sub_key)`, not `path` alone —
     /// without this, two `MergeJson` artifacts at the same path would
     /// silently overwrite each other in state.
@@ -235,10 +240,10 @@ mod tests {
     fn distinct_sub_keys_at_the_same_path_do_not_collide() {
         // Regression test: the MCP adapter emits one `MergeJson` artifact
         // per dependency, and multiple dependencies of one skill share a
-        // path (e.g. `.vscode/mcp.json`). Keying only on `path` would let
+        // path (e.g. `.mcp.json`). Keying only on `path` would let
         // the second dependency's record silently clobber the first's.
         let mut state = StateFile::default();
-        let mut a = sample_record("/workspace/.vscode/mcp.json");
+        let mut a = sample_record("/workspace/.mcp.json");
         a.kind = ArtifactKind::MergeJson;
         a.sub_key = Some("/mcpServers/rust-analyzer-mcp".to_string());
         let mut b = a.clone();

@@ -37,7 +37,7 @@ pub fn init(root: &Path) -> Result<()> {
     if root.join(".agents").is_dir() {
         detected.push("antigravity".to_string());
     }
-    if root.join(".vscode/mcp.json").is_file() {
+    if root.join(".mcp.json").is_file() {
         detected.push("mcp".to_string());
     }
 
@@ -364,11 +364,13 @@ fn finish_sync(report: &SyncReport, unreadable: usize, command: &str) -> Result<
     for (skill, file) in &report.adopted {
         println!("  adopted {} into the cache for {skill}", file.display());
     }
-    for (skill, path) in &report.removed {
-        println!(
-            "  removed {} — {skill} no longer produces it",
-            path.display()
-        );
+    for removed in &report.removed {
+        let (skill, path) = (&removed.skill, removed.path.display());
+        if removed.from_shared_file {
+            println!("  removed {skill}'s entry from {path}");
+        } else {
+            println!("  removed {path} — {skill} no longer produces it");
+        }
     }
     for (skill, path) in &report.left_shared {
         println!(

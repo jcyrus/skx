@@ -65,6 +65,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- MCP servers were written where nothing read them. A workspace skill's now go
+  to the root `.mcp.json`, which Copilot in VS Code and Claude Code read, and a
+  global skill's to Goose's `config.yaml` if Goose is set up. The next
+  `skx sync` removes the old entries.
+- MCP server names containing `/` were split into nested keys.
+- Editing a shared JSON file sorted all of its keys alphabetically.
 - Turning off a target, or moving a skill between local and global, left the
   old files active in the agent. `skx sync` and `skx export` now remove them,
   and the TUI marks the target as needing attention until then.
