@@ -1070,3 +1070,33 @@ fn a_global_skill_configures_goose_without_disturbing_its_config() {
     env.ok(&["remove", NAME, "--global", "--force"]);
     assert_eq!(read(), mine);
 }
+
+/// `ulimit -f` makes the system kill skx partway through writing a large
+/// file, which is as close to a crash or a full disk as a test can get.
+#[cfg(unix)]
+#[test]
+fn being_killed_mid_write_does_not_damage_a_shared_file() {
+    let env = setup();
+    let mine = format!(
+        r#"{{"mcpServers":{{"mine":{{"command":"m"}}}},"notes":"{}"}}"#,
+        "x".repeat(200_000)
+    );
+    env.write(".mcp.json", &mine);
+    env.add(&[]);
+
+    let output = std::process::Command::new("sh")
+        .args(["-c", "ulimit -f 64; exec \"$0\" sync"])
+        .arg(env!("CARGO_BIN_EXE_skx"))
+        .current_dir(&env.workspace)
+        .env(skx_core::HOME_OVERRIDE, &env.home)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "the limit should have stopped it");
+    assert_eq!(env.read(".mcp.json"), mine);
+
+    // And the next run picks up where that one left off.
+    env.skx(&["sync", "--force"]);
+    let text = env.read(".mcp.json");
+    assert!(text.contains("mine") && text.contains("rust-analyzer-mcp"));
+    assert!(env.ok(&["audit"]).contains("Everything in sync"));
+}

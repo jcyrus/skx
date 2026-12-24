@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::artifact::Artifact;
 use crate::error::{Result, SkillError};
+use crate::fsutil::write_file;
 
 /// Where the drift-detection state file lives, given a workspace root.
 /// Shared by `skx_cli` and `skx_tui` so both resolve the same file.
@@ -131,10 +132,7 @@ impl StateFile {
                 source,
             })?;
         }
-        std::fs::write(path, raw).map_err(|source| SkillError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+        write_file(path, raw)
     }
 
     pub fn record_for(&self, path: &Path, sub_key: Option<&str>) -> Option<&ArtifactRecord> {

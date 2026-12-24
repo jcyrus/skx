@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SkillError};
+use crate::fsutil::write_file;
 
 /// Where preferences live, given a home directory.
 pub fn config_path(home: &Path) -> PathBuf {
@@ -128,10 +129,7 @@ impl Config {
                 source,
             })?;
         }
-        std::fs::write(path, raw).map_err(|source| SkillError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+        write_file(path, raw)
     }
 
     /// Applies a `--theme` flag over whatever the config says. The flag is

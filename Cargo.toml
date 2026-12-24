@@ -25,14 +25,15 @@ skx_adapters = { path = "crates/skx_adapters" }
 skx_tui = { path = "crates/skx_tui" }
 
 serde = { version = "1", features = ["derive"] }
-serde_yaml = "0.9"
+# The maintained continuation of serde_yaml, by the YAML organization. Same
+# API, so it keeps the old name in code.
+serde_yaml = { package = "yaml_serde", version = "0.10" }
 # preserve_order: skx edits JSON files people also edit and commit, so it
 # must not re-sort their keys.
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.8"
 sha2 = "0.10"
 walkdir = "2"
-notify = "6"
 thiserror = "1"
 anyhow = "1"
 tracing = "0.1"
@@ -42,7 +43,6 @@ ratatui = "0.30"
 crossterm = "0.29"
 tempfile = "3"
 tui-markdown = "0.3"
-tui-scrollview = "0.6"
 nucleo-matcher = "0.3"
 dirs = "5"
 libc = "0.2"
