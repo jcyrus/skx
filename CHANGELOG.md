@@ -6,12 +6,43 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+skx can now install skills straight from Git repositories.
+
 ### Added
 
 - **Installing from Git.** `skx add` takes a repository URL, or a link to a
-  folder on GitHub or GitLab, and records the exact commit in `skx.toml`.
-  `--ref` picks a branch, tag or commit.
-- `skx add --skill` and `--all` choose from a source holding several skills.
+  folder on GitHub or GitLab:
+
+  ```bash
+  skx add https://github.com/anthropics/skills --skill pdf
+  ```
+
+  It uses your own `git`, so private repositories work if `git` can already
+  reach them.
+- `--ref` picks a branch, tag or commit. `skx.toml` records the exact commit
+  installed, and nothing updates until you run `skx add` again. skx then lists
+  the files that changed.
+- `--skill` and `--all` choose from a source holding several skills. Without
+  either, skx lists them and stops.
+- skx installs with Homebrew: `brew install jcyrus/tap/skx`.
+
+### Safety
+
+Agents follow what a skill says, so read one before you sync it.
+
+- `skx add` shows any MCP server commands a skill from Git would run.
+- A repository can't replace a skill you installed from somewhere else, and
+  links leading out of it aren't followed.
+- Plain `http` URLs, and URLs containing a password or token, are refused.
+
+### Known limits
+
+- Updating a skill you've already synced reaches Claude Code and Antigravity
+  at once, because they link to it. The changed files are listed afterwards.
+- skx 0.1.0 can read a `skx.toml` with skills from Git, but drops the recorded
+  commits when it saves the file. Update skx everywhere you share one.
 
 ## [0.1.0] - 2026-12-24
 
