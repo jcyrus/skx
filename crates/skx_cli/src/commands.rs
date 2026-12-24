@@ -6,22 +6,61 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use skx_adapters::KNOWN_TARGET_IDS;
+use serde_json::{Value, json};
 use skx_adapters::engine::{
-    ConflictKind, SyncOptions, SyncReport, global_records, reaches_no_agent, release_shared,
-    remove_artifacts, sync_skills,
+    ConflictKind, Problem, SyncOptions, SyncReport, global_records, reaches_no_agent,
+    release_shared, remove_artifacts, sync_skills,
 };
+use skx_adapters::{AdapterError, KNOWN_TARGET_IDS};
 use skx_core::{
-    CompileCtx, Contents, DriftStatus, LinkStrategy, Manifest, ManifestEntry, Scope, Skill,
+    Change, CompileCtx, Contents, DriftStatus, LinkStrategy, Manifest, ManifestEntry, Scope, Skill,
     SkillName, StateFile, artifact_kind_and_sub_key, default_pick, group_by_name, manifest_path,
     scan_for_unmanaged_skills, state_path, unknown_targets,
 };
 
-pub fn init(root: &Path) -> Result<()> {
+/// `println!`, except that a reader who has seen enough (`skx list | head`)
+/// ends the output instead of crashing skx partway through its work.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+/// Whether everything asked for is as it should be. `false` is an answer,
+/// not an error: `main` turns it into exit code 1, and errors into 2.
+pub type Outcome = Result<bool>;
+
+/// How `sync` and `export` run.
+#[derive(Clone, Copy)]
+pub struct RunMode {
+    pub force: bool,
+    pub dry_run: bool,
+    pub json: bool,
+}
+
+fn print_json(value: &Value) {
+    say!("{value:#}");
+}
+
+/// Paths and scopes as JSON strings. A path that isn't UTF-8 is written
+/// lossily rather than failing the whole report.
+fn path_json(path: &Path) -> Value {
+    path.to_string_lossy().into()
+}
+
+fn scope_json(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Global => "global",
+        Scope::Local => "local",
+    }
+}
+
+pub fn init(root: &Path) -> Outcome {
     let path = manifest_path(root);
     if path.exists() {
-        println!("{} already exists; leaving it untouched.", path.display());
-        return Ok(());
+        say!("{} already exists; leaving it untouched.", path.display());
+        return Ok(true);
     }
 
     let mut detected = Vec::new();
@@ -48,18 +87,18 @@ pub fn init(root: &Path) -> Result<()> {
     manifest.save(&path)?;
 
     if detected.is_empty() {
-        println!(
+        say!(
             "Initialized {} (no existing agent folders detected).",
             path.display()
         );
     } else {
-        println!(
+        say!(
             "Initialized {} — detected targets: {}",
             path.display(),
             detected.join(", ")
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Resolves `--agent` values to target ids, accepting the spellings people
@@ -120,7 +159,7 @@ fn choose_targets(
         .collect()
 }
 
-pub fn add(root: &Path, home: &Path, source: &str, global: bool, agents: &[String]) -> Result<()> {
+pub fn add(root: &Path, home: &Path, source: &str, global: bool, agents: &[String]) -> Outcome {
     if source.contains("://") {
         bail!(
             "URL sources aren't supported yet — pass a local path to a SKILL.md \
@@ -160,7 +199,7 @@ pub fn add(root: &Path, home: &Path, source: &str, global: bool, agents: &[Strin
     } else {
         if agents.is_empty() {
             let kept: Vec<&str> = targets.keys().map(String::as_str).collect();
-            println!("Kept the installed copy's targets: {}", kept.join(", "));
+            say!("Kept the installed copy's targets: {}", kept.join(", "));
         }
         skill.frontmatter.targets = targets;
         Some(skx_core::render_skill(&skill)?)
@@ -180,7 +219,7 @@ pub fn add(root: &Path, home: &Path, source: &str, global: bool, agents: &[Strin
     };
     let copied = skx_core::install_skill(&skill_md_path, rendered.as_deref(), &dest_dir, contents)?;
     if !copied.bundled.is_empty() {
-        println!("Bundled: {}", copied.bundled.join(", "));
+        say!("Bundled: {}", copied.bundled.join(", "));
     }
     for link in &copied.skipped_links {
         eprintln!(
@@ -200,7 +239,7 @@ pub fn add(root: &Path, home: &Path, source: &str, global: bool, agents: &[Strin
     });
     manifest.save(&path)?;
 
-    println!(
+    say!(
         "Added {name} v{version} ({scope:?} scope) → {}",
         dest.display()
     );
@@ -211,7 +250,7 @@ pub fn add(root: &Path, home: &Path, source: &str, global: bool, agents: &[Strin
         );
     }
     if reaches_no_agent(&skill) {
-        println!(
+        say!(
             "It declares no agent to compile for, so `skx sync` won't write it anywhere yet. \
              Choose with `skx add {source} --agent claude_code` (or {}).",
             KNOWN_TARGET_IDS
@@ -222,41 +261,63 @@ pub fn add(root: &Path, home: &Path, source: &str, global: bool, agents: &[Strin
                 .join(", ")
         );
     } else {
-        println!("Run `skx sync` to compile it into your agent configs.");
+        say!("Run `skx sync` to compile it into your agent configs.");
     }
-    Ok(())
+    Ok(true)
+}
+
+fn unreachable<'a>(skills: impl Iterator<Item = &'a Skill>) -> Vec<&'a str> {
+    skills
+        .filter(|skill| reaches_no_agent(skill))
+        .map(|skill| skill.frontmatter.name.as_str())
+        .collect()
 }
 
 /// Names the skills that are installed but reach no agent, so that a run
 /// which wrote nothing for them doesn't read as success.
-fn note_unreachable<'a>(skills: impl Iterator<Item = &'a Skill>) {
-    let names: Vec<&str> = skills
-        .filter(|skill| reaches_no_agent(skill))
-        .map(|skill| skill.frontmatter.name.as_str())
-        .collect();
+fn note_unreachable(names: &[&str]) {
     if !names.is_empty() {
-        println!(
+        say!(
             "note: {} skill(s) declare no agent, so nothing is compiled for them: {}",
             names.len(),
             names.join(", ")
         );
-        println!("Choose agents with `skx add <path> --agent <agent>`, or Space in `skx tui`.");
+        say!("Choose agents with `skx add <path> --agent <agent>`, or Space in `skx tui`.");
     }
 }
 
-pub fn list(root: &Path) -> Result<()> {
+pub fn list(root: &Path, json: bool) -> Outcome {
     let manifest = Manifest::load(&manifest_path(root))?;
+    if json {
+        let skills: Vec<Value> = manifest
+            .skills
+            .iter()
+            .map(|entry| {
+                json!({
+                    "name": entry.name,
+                    "version": entry.version,
+                    "scope": scope_json(entry.scope),
+                    "source": entry.source,
+                })
+            })
+            .collect();
+        print_json(&json!({ "skills": skills }));
+        return Ok(true);
+    }
     if manifest.skills.is_empty() {
-        println!("No skills installed. Run `skx add <path>` first.");
-        return Ok(());
+        say!("No skills installed. Run `skx add <path>` first.");
+        return Ok(true);
     }
     for entry in &manifest.skills {
-        println!(
+        say!(
             "{} v{} ({:?}) — {}",
-            entry.name, entry.version, entry.scope, entry.source
+            entry.name,
+            entry.version,
+            entry.scope,
+            entry.source
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The " (would declare X on import)" suffix shown next to a candidate
@@ -280,17 +341,34 @@ fn target_hint(skill: &skx_core::DiscoveredSkill) -> String {
 /// anything into the cache, so running it in CI or by habit can't
 /// silently change what's installed. To actually bring skills in, open
 /// `skx tui` and press `d`.
-pub fn discover(root: &Path, home: &Path, extra_roots: &[PathBuf]) -> Result<()> {
+pub fn discover(root: &Path, home: &Path, extra_roots: &[PathBuf], json: bool) -> Outcome {
     let manifest = Manifest::load(&manifest_path(root))?;
     let scan = scan_for_unmanaged_skills(&manifest, root, home, extra_roots);
+    if json {
+        let found: Vec<Value> = scan
+            .found
+            .iter()
+            .map(|skill| {
+                json!({
+                    "name": skill.skill.frontmatter.name.as_str(),
+                    "version": skill.skill.frontmatter.effective_version(),
+                    "scope": scope_json(skill.scope_hint),
+                    "path": path_json(&skill.path),
+                })
+            })
+            .collect();
+        let unreadable: Vec<String> = scan.unreadable.iter().map(ToString::to_string).collect();
+        print_json(&json!({ "found": found, "unreadable": unreadable }));
+        return Ok(true);
+    }
     for error in &scan.unreadable {
         eprintln!("unreadable: {error}");
     }
     let found = scan.found;
 
     if found.is_empty() {
-        println!("No unmanaged skills found.");
-        return Ok(());
+        say!("No unmanaged skills found.");
+        return Ok(true);
     }
 
     let groups = group_by_name(&found);
@@ -299,7 +377,7 @@ pub fn discover(root: &Path, home: &Path, extra_roots: &[PathBuf]) -> Result<()>
     for indices in groups.values() {
         if indices.len() == 1 {
             let skill = &found[indices[0]];
-            println!(
+            say!(
                 "{} v{} ({:?}){} — {}",
                 skill.skill.frontmatter.name,
                 skill.skill.frontmatter.effective_version(),
@@ -309,7 +387,7 @@ pub fn discover(root: &Path, home: &Path, extra_roots: &[PathBuf]) -> Result<()>
             );
         } else {
             let pick = default_pick(&found, indices);
-            println!(
+            say!(
                 "{} — {} candidates found, conflict:",
                 found[indices[0]].skill.frontmatter.name,
                 indices.len()
@@ -317,7 +395,7 @@ pub fn discover(root: &Path, home: &Path, extra_roots: &[PathBuf]) -> Result<()>
             for &i in indices {
                 let skill = &found[i];
                 let marker = if i == pick { "*" } else { " " };
-                println!(
+                say!(
                     "  {marker} v{} ({:?}){} — {}",
                     skill.skill.frontmatter.effective_version(),
                     skill.scope_hint,
@@ -328,53 +406,159 @@ pub fn discover(root: &Path, home: &Path, extra_roots: &[PathBuf]) -> Result<()>
         }
     }
 
-    println!(
+    say!(
         "\n{} unmanaged skill(s) found ({conflicts} naming conflict(s), marked with * for the default pick).",
         found.len()
     );
-    println!("Run `skx tui` and press 'd' to review and import them.");
-    Ok(())
+    say!("Run `skx tui` and press 'd' to review and import them.");
+    Ok(true)
 }
 
-/// Loads the cached copy of every entry, reporting the ones that can't be
-/// read. The second value is how many that was.
+/// Skills whose cached copy couldn't be read, and why.
+type Unreadable = Vec<(String, String)>;
+
 fn load_entries(
     entries: &[ManifestEntry],
     root: &Path,
     home: &Path,
-) -> (Vec<(ManifestEntry, Skill)>, usize) {
+) -> (Vec<(ManifestEntry, Skill)>, Unreadable) {
     let mut loaded = Vec::new();
-    let mut unreadable = 0usize;
+    let mut unreadable = Vec::new();
     for entry in entries {
         let cache_file = skx_core::skill_path(entry.scope, root, home, &entry.name);
         match skx_core::load_skill(&cache_file) {
             Ok(skill) => loaded.push((entry.clone(), skill)),
-            Err(e) => {
-                eprintln!("skipping {}: {e}", entry.name);
-                unreadable += 1;
-            }
+            Err(e) => unreadable.push((entry.name.clone(), e.to_string())),
         }
     }
     (loaded, unreadable)
 }
 
-/// Prints everything a sync did that the user should know about, and turns
-/// anything left undone into an error so scripts can see it.
-fn finish_sync(report: &SyncReport, unreadable: usize, command: &str) -> Result<()> {
-    for (skill, file) in &report.adopted {
-        println!("  adopted {} into the cache for {skill}", file.display());
+fn sync_json(
+    skills: &[(ManifestEntry, Skill)],
+    report: &SyncReport,
+    unreadable: &Unreadable,
+    clean: bool,
+    dry_run: bool,
+) -> Value {
+    let pairs = |pairs: &[(String, PathBuf)]| -> Vec<Value> {
+        pairs
+            .iter()
+            .map(|(skill, path)| json!({ "skill": skill, "path": path_json(path) }))
+            .collect()
+    };
+    let problems = |problems: &[Problem]| -> Vec<Value> {
+        problems
+            .iter()
+            .map(|p| json!({ "skill": p.skill, "target": p.target, "message": p.message }))
+            .collect()
+    };
+    json!({
+        "dry_run": dry_run,
+        "clean": clean,
+        "skills": skills.iter().map(|(entry, _)| &entry.name).collect::<Vec<_>>(),
+        "artifacts": report.written.iter().map(|w| json!({
+            "skill": w.skill,
+            "target": w.target,
+            "path": path_json(&w.path),
+            "change": match w.change {
+                Change::Create => "create",
+                Change::Update => "update",
+                Change::Unchanged => "unchanged",
+            },
+        })).collect::<Vec<_>>(),
+        "removed": report.removed.iter().map(|r| json!({
+            "skill": r.skill,
+            "path": path_json(&r.path),
+            "from_shared_file": r.from_shared_file,
+        })).collect::<Vec<_>>(),
+        "adopted": pairs(&report.adopted),
+        "left_shared": pairs(&report.left_shared),
+        "conflicts": report.conflicts.iter().map(|c| json!({
+            "skill": c.skill,
+            "target": c.target,
+            "path": path_json(&c.path),
+            "kind": match c.kind {
+                ConflictKind::Edited => "edited",
+                ConflictKind::Foreign => "foreign",
+                ConflictKind::EditedButUnwanted => "edited_but_unwanted",
+            },
+        })).collect::<Vec<_>>(),
+        "unsupported": problems(&report.unsupported),
+        "failures": problems(&report.failures),
+        "unreadable": unreadable.iter()
+            .map(|(skill, message)| json!({ "skill": skill, "message": message }))
+            .collect::<Vec<_>>(),
+        "unreachable": unreachable(skills.iter().map(|(_, skill)| skill)),
+    })
+}
+
+/// Prints everything a sync did, or in a dry run would do, that the user
+/// should know about. `summary` describes a real run.
+fn finish_sync(
+    skills: &[(ManifestEntry, Skill)],
+    report: &SyncReport,
+    unreadable: &Unreadable,
+    command: &str,
+    summary: &str,
+    mode: RunMode,
+) -> bool {
+    let undone = report.conflicts.len() + report.failures.len() + unreadable.len();
+    let clean = undone == 0;
+    if mode.json {
+        print_json(&sync_json(skills, report, unreadable, clean, mode.dry_run));
+        return clean;
     }
-    for removed in &report.removed {
-        let (skill, path) = (&removed.skill, removed.path.display());
-        if removed.from_shared_file {
-            println!("  removed {skill}'s entry from {path}");
+
+    for (skill, message) in unreadable {
+        eprintln!("skipping {skill}: {message}");
+    }
+    let count = |change| report.written.iter().filter(|w| w.change == change).count();
+    if mode.dry_run {
+        for write in &report.written {
+            let verb = match write.change {
+                Change::Create => "create",
+                Change::Update => "update",
+                Change::Unchanged => continue,
+            };
+            say!(
+                "  would {verb} {} — {} ({})",
+                write.path.display(),
+                write.skill,
+                write.target
+            );
+        }
+        say!(
+            "Dry run, nothing written: {} to create, {} to update, {} to remove, {} unchanged.",
+            count(Change::Create),
+            count(Change::Update),
+            report.removed.len(),
+            count(Change::Unchanged)
+        );
+    } else {
+        say!("{summary}");
+    }
+    note_unreachable(&unreachable(skills.iter().map(|(_, skill)| skill)));
+
+    let (adopted, removed, left, kept) = if mode.dry_run {
+        ("would adopt", "would remove", "would leave", "would keep")
+    } else {
+        ("adopted", "removed", "left", "kept")
+    };
+    for (skill, file) in &report.adopted {
+        say!("  {adopted} {} into the cache for {skill}", file.display());
+    }
+    for item in &report.removed {
+        let (skill, path) = (&item.skill, item.path.display());
+        if item.from_shared_file {
+            say!("  {removed} {skill}'s entry from {path}");
         } else {
-            println!("  removed {path} — {skill} no longer produces it");
+            say!("  {removed} {path} — {skill} no longer produces it");
         }
     }
     for (skill, path) in &report.left_shared {
-        println!(
-            "  left {} — {skill}'s global copy, which other workspaces may use",
+        say!(
+            "  {left} {} — {skill}'s global copy, which other workspaces may use",
             path.display()
         );
     }
@@ -391,7 +575,7 @@ fn finish_sync(report: &SyncReport, unreadable: usize, command: &str) -> Result<
             }
         };
         eprintln!(
-            "  [{} / {}] kept {} — {why}",
+            "  [{} / {}] {kept} {} — {why}",
             conflict.skill,
             conflict.target,
             conflict.path.display()
@@ -402,12 +586,15 @@ fn finish_sync(report: &SyncReport, unreadable: usize, command: &str) -> Result<
             "To discard a kept file in favour of skx's result: `skx {command} <name> --force`."
         );
     }
-
-    let undone = report.conflicts.len() + report.failures.len() + unreadable;
-    if undone > 0 {
-        bail!("{undone} item(s) were not written");
+    if !clean {
+        let verb = if mode.dry_run {
+            "would not be"
+        } else {
+            "were not"
+        };
+        eprintln!("{undone} item(s) {verb} written");
     }
-    Ok(())
+    clean
 }
 
 /// The manifest entries called `names`, or all of them if none are given.
@@ -426,14 +613,14 @@ fn select_entries(manifest: &Manifest, names: &[String]) -> Result<Vec<ManifestE
         .collect()
 }
 
-pub fn sync(root: &Path, home: &Path, names: &[String], force: bool) -> Result<()> {
+pub fn sync(root: &Path, home: &Path, names: &[String], mode: RunMode) -> Outcome {
     let manifest = Manifest::load(&manifest_path(root))?;
-    if manifest.skills.is_empty() {
-        println!("No skills installed. Run `skx add <path>` first.");
-        return Ok(());
+    let entries = select_entries(&manifest, names)?;
+    if manifest.skills.is_empty() && !mode.json {
+        say!("No skills installed. Run `skx add <path>` first.");
+        return Ok(true);
     }
 
-    let entries = select_entries(&manifest, names)?;
     let mut state = StateFile::load(&state_path(root))?;
     let (skills, unreadable) = load_entries(&entries, root, home);
     let options = SyncOptions {
@@ -441,20 +628,42 @@ pub fn sync(root: &Path, home: &Path, names: &[String], force: bool) -> Result<(
         home,
         export_to: None,
         installed: &manifest.skills,
-        force,
+        force: mode.force,
+        dry_run: mode.dry_run,
     };
     let report = sync_skills(&skills, &mut state, &options, |_, _| true);
     // Saved before anything is reported, so a partly failed run still
     // tracks every artifact that reached disk.
-    state.save(&state_path(root))?;
+    if !mode.dry_run && !manifest.skills.is_empty() {
+        state.save(&state_path(root))?;
+    }
 
-    println!(
+    let summary = format!(
         "Synced {} skill(s), wrote/linked {} artifact(s).",
         skills.len(),
-        report.written
+        report.written.len()
     );
-    note_unreachable(skills.iter().map(|(_, skill)| skill));
-    finish_sync(&report, unreadable, "sync")
+    Ok(finish_sync(
+        &skills,
+        &report,
+        &unreadable,
+        "sync",
+        &summary,
+        mode,
+    ))
+}
+
+/// The absolute form of `out`, which need not exist yet: its deepest
+/// existing ancestor with links resolved, then the rest. Matches what
+/// `canonicalize` returns once the directory has been created.
+fn resolve_out(out: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(out)?;
+    for ancestor in absolute.ancestors() {
+        if let Ok(real) = ancestor.canonicalize() {
+            return Ok(real.join(absolute.strip_prefix(ancestor)?));
+        }
+    }
+    Ok(absolute)
 }
 
 /// Compiles installed skills into standalone static files under `out`, for
@@ -466,17 +675,20 @@ pub fn sync(root: &Path, home: &Path, names: &[String], force: bool) -> Result<(
 /// a workspace: files skx didn't export are kept. What was exported is
 /// tracked in `.skx/export-state.toml`, in *this* workspace, so the bundle
 /// itself stays free of skx bookkeeping.
-pub fn export(root: &Path, home: &Path, out: &Path, names: &[String], force: bool) -> Result<()> {
+pub fn export(root: &Path, home: &Path, out: &Path, names: &[String], mode: RunMode) -> Outcome {
     let manifest = Manifest::load(&manifest_path(root))?;
-    if manifest.skills.is_empty() {
-        println!("No skills installed. Run `skx add <path>` first.");
-        return Ok(());
+    let entries = select_entries(&manifest, names)?;
+    if manifest.skills.is_empty() && !mode.json {
+        say!("No skills installed. Run `skx add <path>` first.");
+        return Ok(true);
     }
 
-    let entries = select_entries(&manifest, names)?;
-    std::fs::create_dir_all(out)?;
+    let writes = !mode.dry_run && !manifest.skills.is_empty();
+    if writes {
+        std::fs::create_dir_all(out)?;
+    }
     // Absolute, so records from different output directories stay distinct.
-    let target_root = out.canonicalize()?;
+    let target_root = resolve_out(out)?;
     let export_state_path = root.join(".skx/export-state.toml");
     let mut state = StateFile::load(&export_state_path)?;
     let (skills, unreadable) = load_entries(&entries, root, home);
@@ -485,19 +697,28 @@ pub fn export(root: &Path, home: &Path, out: &Path, names: &[String], force: boo
         home,
         export_to: Some(&target_root),
         installed: &manifest.skills,
-        force,
+        force: mode.force,
+        dry_run: mode.dry_run,
     };
     let report = sync_skills(&skills, &mut state, &options, |_, _| true);
-    state.save(&export_state_path)?;
+    if writes {
+        state.save(&export_state_path)?;
+    }
 
-    println!(
+    let summary = format!(
         "Exported {} skill(s), wrote {} file(s) to {}",
         skills.len(),
-        report.written,
+        report.written.len(),
         out.display()
     );
-    note_unreachable(skills.iter().map(|(_, skill)| skill));
-    finish_sync(&report, unreadable, "export")
+    Ok(finish_sync(
+        &skills,
+        &report,
+        &unreadable,
+        "export",
+        &summary,
+        mode,
+    ))
 }
 
 /// Uninstalls `name`.
@@ -505,7 +726,7 @@ pub fn export(root: &Path, home: &Path, out: &Path, names: &[String], force: boo
 /// A global skill's cache and links are shared by every workspace that
 /// installed it, and skx has no list of those. So removing one only
 /// deregisters it here unless `global` says to delete it everywhere.
-pub fn remove(root: &Path, home: &Path, name: &str, global: bool, force: bool) -> Result<()> {
+pub fn remove(root: &Path, home: &Path, name: &str, global: bool, force: bool) -> Outcome {
     let path = manifest_path(root);
     let mut manifest = Manifest::load(&path)?;
     let entry = manifest.get(name).cloned();
@@ -517,14 +738,14 @@ pub fn remove(root: &Path, home: &Path, name: &str, global: bool, force: bool) -
         // Not registered here, but the global copy can still be deleted.
         (None, true) if SkillName::parse(name).is_ok() => Scope::Global,
         (None, _) => {
-            println!("No installed skill named {name}.");
-            return Ok(());
+            say!("No installed skill named {name}.");
+            return Ok(true);
         }
     };
     let cache_dir = skx_core::skill_dir(scope, root, home, name);
     if entry.is_none() && !cache_dir.exists() {
-        println!("No global skill named {name}.");
-        return Ok(());
+        say!("No global skill named {name}.");
+        return Ok(true);
     }
 
     let mut state = StateFile::load(&state_path(root))?;
@@ -534,12 +755,12 @@ pub fn remove(root: &Path, home: &Path, name: &str, global: bool, force: bool) -
         manifest.remove(name);
         manifest.save(&path)?;
         state.save(&state_path(root))?;
-        println!("Removed {name} from this workspace.");
-        println!(
+        say!("Removed {name} from this workspace.");
+        say!(
             "Its global copy and links were kept, since other workspaces may use them. \
              To delete it everywhere: `skx remove {name} --global`."
         );
-        return Ok(());
+        return Ok(true);
     }
 
     if scope == Scope::Global
@@ -567,11 +788,12 @@ pub fn remove(root: &Path, home: &Path, name: &str, global: bool, force: bool) -
         export_to: None,
         installed: &remaining,
         force,
+        dry_run: false,
     };
     let records = release_shared(records, &mut state, &options);
     let report = remove_artifacts(records, force);
     for kept in &report.kept {
-        println!(
+        say!(
             "  kept {} — it was changed outside skx, which no longer tracks it",
             kept.display()
         );
@@ -585,7 +807,8 @@ pub fn remove(root: &Path, home: &Path, name: &str, global: bool, force: bool) -
         // Still installed: the cache and manifest entry stay so the user
         // can fix the cause and run this again.
         state.save(&state_path(root))?;
-        bail!("{count} artifact(s) could not be removed, so {name} is still installed");
+        eprintln!("{count} artifact(s) could not be removed, so {name} is still installed");
+        return Ok(false);
     }
 
     if cache_dir.exists() {
@@ -594,26 +817,49 @@ pub fn remove(root: &Path, home: &Path, name: &str, global: bool, force: bool) -
     manifest.remove(name);
     manifest.save(&path)?;
     state.save(&state_path(root))?;
-    println!("Removed {name} ({} artifact(s) unlinked).", report.removed);
-    Ok(())
+    say!("Removed {name} ({} artifact(s) unlinked).", report.removed);
+    Ok(true)
 }
 
-pub fn audit(root: &Path, home: &Path) -> Result<()> {
-    let manifest = Manifest::load(&manifest_path(root))?;
-    let state = StateFile::load(&state_path(root))?;
-    let adapters = skx_adapters::default_adapters();
+/// Something `audit` found out of place.
+struct Issue {
+    skill: String,
+    target: Option<String>,
+    path: Option<PathBuf>,
+    /// Stable, for `--json`.
+    status: &'static str,
+    message: String,
+}
 
+/// Compares what is on disk with what a sync would leave there.
+///
+/// One unreadable file is an issue like any other, so it can't hide the
+/// state of everything else.
+fn find_issues(
+    manifest: &Manifest,
+    state: &StateFile,
+    root: &Path,
+    home: &Path,
+) -> (Vec<Issue>, Vec<Skill>) {
+    let adapters = skx_adapters::default_adapters();
     let mut seen: HashSet<(PathBuf, Option<String>)> = HashSet::new();
-    let mut issues = 0usize;
+    let mut failed: HashSet<(String, String)> = HashSet::new();
+    let mut issues = Vec::new();
     let mut loaded = Vec::new();
 
     for entry in &manifest.skills {
-        let cache_file = skx_core::skill_path(entry.scope, root, home, &entry.name);
+        let cache = skx_core::skill_dir(entry.scope, root, home, &entry.name);
+        let cache_file = cache.join("SKILL.md");
         let skill = match skx_core::load_skill(&cache_file) {
             Ok(skill) => skill,
             Err(e) => {
-                println!("[{}] cache missing or invalid: {e}", entry.name);
-                issues += 1;
+                issues.push(Issue {
+                    skill: entry.name.clone(),
+                    target: None,
+                    path: Some(cache_file),
+                    status: "unreadable",
+                    message: format!("cache missing or invalid: {e}"),
+                });
                 continue;
             }
         };
@@ -622,39 +868,52 @@ pub fn audit(root: &Path, home: &Path) -> Result<()> {
             root,
             home,
             scope: entry.scope,
-            cache: &skx_core::skill_dir(entry.scope, root, home, &entry.name),
+            cache: &cache,
         };
         for adapter in &adapters {
-            let Ok(output) = adapter.compile(&skill, &ctx) else {
-                continue;
+            let mut issue = |path: Option<&Path>, status, message: String| {
+                issues.push(Issue {
+                    skill: entry.name.clone(),
+                    target: Some(adapter.target_name().to_string()),
+                    path: path.map(Path::to_path_buf),
+                    status,
+                    message,
+                });
+            };
+            let output = match adapter.compile(&skill, &ctx) {
+                Ok(output) => output,
+                Err(AdapterError::Unsupported { .. }) => continue,
+                Err(e) => {
+                    failed.insert((entry.name.clone(), adapter.target_name().to_string()));
+                    issue(None, "error", e.to_string());
+                    continue;
+                }
             };
             for artifact in &output.artifacts {
                 let (_, sub_key) = artifact_kind_and_sub_key(artifact);
-                seen.insert((artifact.path().to_path_buf(), sub_key.clone()));
+                let path = artifact.path();
+                seen.insert((path.to_path_buf(), sub_key.clone()));
 
-                let Some(record) = state.record_for(artifact.path(), sub_key.as_deref()) else {
-                    println!(
-                        "[{} / {}] {} — not yet synced",
-                        entry.name,
-                        adapter.target_name(),
-                        artifact.path().display()
-                    );
-                    issues += 1;
+                let Some(record) = state.record_for(path, sub_key.as_deref()) else {
+                    issue(Some(path), "not_synced", "not yet synced".to_string());
                     continue;
                 };
-
                 let cache_source = matches!(adapter.link_strategy(), LinkStrategy::Symlink)
                     .then_some(cache_file.as_path());
-                let fresh = skx_core::fresh_hash(artifact, adapter.link_strategy(), cache_source)?;
-                let status = skx_core::audit_record(record, Some(&fresh))?;
-                if status != DriftStatus::InSync {
-                    issues += 1;
-                    println!(
-                        "[{} / {}] {} — {status:?}",
-                        entry.name,
-                        adapter.target_name(),
-                        artifact.path().display()
-                    );
+                let status = skx_core::fresh_hash(artifact, adapter.link_strategy(), cache_source)
+                    .and_then(|fresh| skx_core::audit_record(record, Some(&fresh)));
+                match status {
+                    Ok(DriftStatus::InSync) => {}
+                    Ok(drift) => {
+                        let status = match drift {
+                            DriftStatus::InSync => "in_sync",
+                            DriftStatus::UpstreamChanged => "upstream_changed",
+                            DriftStatus::UserModified => "user_modified",
+                            DriftStatus::Missing => "missing",
+                        };
+                        issue(Some(path), status, format!("{drift:?}"));
+                    }
+                    Err(e) => issue(Some(path), "error", e.to_string()),
                 }
             }
         }
@@ -663,27 +922,80 @@ pub fn audit(root: &Path, home: &Path) -> Result<()> {
 
     for record in &state.artifacts {
         let key = (record.path.clone(), record.sub_key.clone());
-        if !seen.contains(&key) {
-            issues += 1;
-            let why = if manifest.get(&record.skill).is_some() {
-                "no longer produced by this skill; `skx sync` removes it"
-            } else {
-                "orphaned record (not produced by any installed skill)"
-            };
-            println!(
-                "[{} / {}] {} — {why}",
-                record.skill,
-                record.target,
-                record.path.display()
-            );
+        // What a target that fails to compile wants is unknown, and `sync`
+        // leaves its files alone.
+        if seen.contains(&key) || failed.contains(&(record.skill.clone(), record.target.clone())) {
+            continue;
         }
+        let unreadable = issues
+            .iter()
+            .any(|i| i.status == "unreadable" && i.skill == record.skill);
+        let (status, message) = if unreadable {
+            continue;
+        } else if manifest.get(&record.skill).is_some() {
+            (
+                "unwanted",
+                "no longer produced by this skill; `skx sync` removes it",
+            )
+        } else {
+            (
+                "orphaned",
+                "orphaned record (not produced by any installed skill)",
+            )
+        };
+        issues.push(Issue {
+            skill: record.skill.clone(),
+            target: Some(record.target.clone()),
+            path: Some(record.path.clone()),
+            status,
+            message: message.to_string(),
+        });
+    }
+    (issues, loaded)
+}
+
+pub fn audit(root: &Path, home: &Path, json: bool) -> Outcome {
+    let manifest = Manifest::load(&manifest_path(root))?;
+    let state = StateFile::load(&state_path(root))?;
+    let (issues, loaded) = find_issues(&manifest, &state, root, home);
+    let clean = issues.is_empty();
+    let unreachable = unreachable(loaded.iter());
+
+    if json {
+        let issues: Vec<Value> = issues
+            .iter()
+            .map(|issue| {
+                json!({
+                    "skill": issue.skill,
+                    "target": issue.target,
+                    "path": issue.path.as_deref().map(path_json),
+                    "status": issue.status,
+                    "message": issue.message,
+                })
+            })
+            .collect();
+        print_json(&json!({ "clean": clean, "issues": issues, "unreachable": unreachable }));
+        return Ok(clean);
     }
 
-    note_unreachable(loaded.iter());
-    if issues == 0 {
-        println!("Everything in sync.");
-    } else {
-        println!("{issues} issue(s) found.");
+    for issue in &issues {
+        let target = issue.target.as_ref().map(|t| format!(" / {t}"));
+        let place = match (&issue.target, &issue.path) {
+            (Some(_), Some(path)) => format!("{} — ", path.display()),
+            _ => String::new(),
+        };
+        say!(
+            "[{}{}] {place}{}",
+            issue.skill,
+            target.unwrap_or_default(),
+            issue.message
+        );
     }
-    Ok(())
+    note_unreachable(&unreachable);
+    if clean {
+        say!("Everything in sync.");
+    } else {
+        say!("{} issue(s) found.", issues.len());
+    }
+    Ok(clean)
 }

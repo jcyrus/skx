@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Scripting support.** `--json` on `list`, `discover`, `audit`, `sync` and
+  `export`, and `--dry-run` on `sync` and `export`.
 - **Agent Skills spec compliance.** `license`, `compatibility`,
   `allowed-tools` and `metadata` are now parsed, and any frontmatter key skx
   doesn't model is preserved verbatim through a round-trip.
@@ -65,6 +67,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `skx audit` exited with 0 even when it found drift. It now exits with 1, and
+  errors in any command exit with 2 rather than 1.
+- One unreadable file stopped `skx audit` from reporting on the rest.
+- Syncing twice removed blank lines from `copilot-instructions.md`.
+- Piping output to something that stops reading, like `head`, crashed skx.
 - A crash or full disk while skx was writing could leave a file cut short,
   including shared ones like `.mcp.json` and Goose's `config.yaml`. Files are
   now replaced whole or not at all, keeping their permissions and any symlink.

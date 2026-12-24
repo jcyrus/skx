@@ -1666,6 +1666,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs",
+ "serde_json",
  "skx_adapters",
  "skx_core",
  "skx_tui",

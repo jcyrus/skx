@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use skx_core::{
-    ArtifactKind, ArtifactRecord, CompileCtx, DriftStatus, LinkStrategy, ManifestEntry, Preflight,
-    Scope, Skill, StateFile, artifact_kind_and_sub_key,
+    ArtifactKind, ArtifactRecord, Change, CompileCtx, DriftStatus, LinkStrategy, ManifestEntry,
+    Preflight, Scope, Skill, StateFile, artifact_kind_and_sub_key,
 };
 
 use crate::{AdapterError, Artifact, KNOWN_TARGET_IDS, SkillAdapter, default_adapters};
@@ -43,6 +43,8 @@ pub struct SyncOptions<'a> {
     pub installed: &'a [ManifestEntry],
     /// Overwrite user content rather than reporting it as a conflict.
     pub force: bool,
+    /// Report what would happen, touching neither disk nor the state.
+    pub dry_run: bool,
 }
 
 impl SyncOptions<'_> {
@@ -93,6 +95,18 @@ pub struct Problem {
     pub message: String,
 }
 
+/// An artifact a sync wrote, or found already in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Write {
+    pub skill: String,
+    pub target: String,
+    pub path: PathBuf,
+    /// Which part of a shared file, as in [`ArtifactRecord::sub_key`].
+    pub sub_key: Option<String>,
+    pub content_hash: String,
+    pub change: Change,
+}
+
 /// An artifact a sync deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Removed {
@@ -102,10 +116,10 @@ pub struct Removed {
     pub from_shared_file: bool,
 }
 
-/// Everything a sync did and declined to do.
+/// Everything a sync did and declined to do, or would in a dry run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
-    pub written: usize,
+    pub written: Vec<Write>,
     /// `(skill, relative path)` of files moved into the cache. skx moved
     /// files nobody asked it to move, so callers must say so.
     pub adopted: Vec<(String, PathBuf)>,
@@ -130,8 +144,8 @@ impl SyncReport {
 }
 
 /// Compiles `skills` through every adapter and writes the results, removes
-/// what they no longer produce, and updates `state` to match. The caller saves `state`, and should do so whatever the
-/// report says.
+/// what they no longer produce, and updates `state` to match. The caller
+/// saves `state`, whatever the report says, unless this is a dry run.
 ///
 /// `on_skill` is called with each skill's name and position before it is
 /// written; returning `false` stops the run there.
@@ -272,7 +286,7 @@ fn prune(
             }
             continue;
         }
-        match remove_one(&record, options.force) {
+        match remove_one(&record, options.force, options.dry_run) {
             Ok(Removal::Removed) => report.removed.push(Removed {
                 from_shared_file: record.sub_key.is_some(),
                 skill: record.skill,
@@ -366,6 +380,13 @@ fn sync_target(
         message,
     };
 
+    let conflict = |artifact: &Artifact, kind| Conflict {
+        skill: entry.name.clone(),
+        target: target.to_string(),
+        path: artifact.path().to_path_buf(),
+        kind,
+    };
+
     let output = match adapter.compile(skill, ctx) {
         Ok(output) => output,
         Err(e @ AdapterError::Unsupported { .. }) => {
@@ -383,9 +404,37 @@ fn sync_target(
         None => adapter.link_strategy(),
     };
     for artifact in &output.artifacts {
+        let (kind, sub_key) = artifact_kind_and_sub_key(artifact);
+        let write = |content_hash: String, change: Change| Write {
+            skill: entry.name.clone(),
+            target: target.to_string(),
+            path: artifact.path().to_path_buf(),
+            sub_key: sub_key.clone(),
+            content_hash,
+            change,
+        };
+        if options.dry_run {
+            // Disk doesn't show what earlier skills in this run would have
+            // written, and two can share an MCP server.
+            let planned = report
+                .written
+                .iter()
+                .rfind(|w| w.path == artifact.path() && w.sub_key == sub_key)
+                .map(|w| w.content_hash.clone());
+            match plan_artifact(artifact, strategy, ctx, state, options.force, planned) {
+                Ok(Planned::Write(hash, change, adopted)) => {
+                    report.written.push(write(hash, change));
+                    report
+                        .adopted
+                        .extend(adopted.into_iter().map(|p| (entry.name.clone(), p)));
+                }
+                Ok(Planned::Blocked(kind)) => report.conflicts.push(conflict(artifact, kind)),
+                Err(e) => report.failures.push(problem(e.to_string())),
+            }
+            continue;
+        }
         match write_artifact(artifact, strategy, ctx, state, options.force) {
-            Ok(Written::Done(write)) => {
-                let (kind, sub_key) = artifact_kind_and_sub_key(artifact);
+            Ok(Written::Done(done, change)) => {
                 if kind == ArtifactKind::OwnedDir {
                     // An older skx tracked `<dir>/SKILL.md` on its own. That
                     // path now resolves into the cache, so acting on the
@@ -397,33 +446,65 @@ fn sync_target(
                 }
                 state.upsert(ArtifactRecord {
                     path: artifact.path().to_path_buf(),
-                    sub_key,
+                    sub_key: sub_key.clone(),
                     skill: entry.name.clone(),
                     skill_version: skill.frontmatter.version.clone(),
                     target: target.to_string(),
                     kind,
-                    content_hash: write.content_hash,
-                    symlink_target: write.symlink_target,
+                    content_hash: done.content_hash.clone(),
+                    symlink_target: done.symlink_target,
                 });
-                report.written += 1;
+                report.written.push(write(done.content_hash, change));
                 report
                     .adopted
-                    .extend(write.adopted.into_iter().map(|p| (entry.name.clone(), p)));
+                    .extend(done.adopted.into_iter().map(|p| (entry.name.clone(), p)));
             }
-            Ok(Written::Blocked(kind)) => report.conflicts.push(Conflict {
-                skill: entry.name.clone(),
-                target: target.to_string(),
-                path: artifact.path().to_path_buf(),
-                kind,
-            }),
+            Ok(Written::Blocked(kind)) => report.conflicts.push(conflict(artifact, kind)),
             Err(e) => report.failures.push(problem(e.to_string())),
         }
     }
 }
 
 enum Written {
-    Done(skx_core::WriteResult),
+    Done(skx_core::WriteResult, Change),
     Blocked(ConflictKind),
+}
+
+/// What stands between an artifact and being written.
+enum Clearance {
+    Go,
+    /// Clear the untouched copy that's there first. See [`clearance`].
+    ClearFirst,
+    Blocked(ConflictKind),
+}
+
+fn clearance(
+    artifact: &Artifact,
+    strategy: LinkStrategy,
+    cache_source: Option<&Path>,
+    state: &StateFile,
+    force: bool,
+) -> skx_core::Result<Clearance> {
+    let (_, sub_key) = artifact_kind_and_sub_key(artifact);
+    let record = state.record_for(artifact.path(), sub_key.as_deref());
+    Ok(
+        match skx_core::preflight(artifact, strategy, cache_source, record)? {
+            // An untouched directory holds only skx's own copy (Windows
+            // without symlinks). `apply` would adopt files from it that
+            // were since deleted upstream, so it has to be cleared.
+            Preflight::Untouched => match artifact {
+                Artifact::OwnedDir { path, source }
+                    if path.canonicalize().ok() != source.canonicalize().ok() =>
+                {
+                    Clearance::ClearFirst
+                }
+                _ => Clearance::Go,
+            },
+            Preflight::Modified if !force => Clearance::Blocked(ConflictKind::Edited),
+            Preflight::Foreign if !force => Clearance::Blocked(ConflictKind::Foreign),
+            Preflight::Clear | Preflight::Modified | Preflight::Foreign => Clearance::Go,
+        },
+    )
 }
 
 fn write_artifact(
@@ -435,26 +516,57 @@ fn write_artifact(
 ) -> skx_core::Result<Written> {
     let skill_md = ctx.cache.join("SKILL.md");
     let cache_source = (strategy == LinkStrategy::Symlink).then_some(skill_md.as_path());
-    let (_, sub_key) = artifact_kind_and_sub_key(artifact);
-    let record = state.record_for(artifact.path(), sub_key.as_deref());
 
-    match skx_core::preflight(artifact, strategy, cache_source, record)? {
-        Preflight::Clear => {}
-        Preflight::Untouched => {
-            // An untouched directory holds only skx's own copy (Windows
-            // without symlinks). `apply` would adopt files from it that
-            // were since deleted upstream, so clear it first.
-            if let Artifact::OwnedDir { path, source } = artifact
-                && path.canonicalize().ok() != source.canonicalize().ok()
-            {
-                skx_core::remove_owned_dir(path)?;
-            }
-        }
-        Preflight::Modified if !force => return Ok(Written::Blocked(ConflictKind::Edited)),
-        Preflight::Foreign if !force => return Ok(Written::Blocked(ConflictKind::Foreign)),
-        Preflight::Modified | Preflight::Foreign => {}
+    let clearance = clearance(artifact, strategy, cache_source, state, force)?;
+    if let Clearance::Blocked(kind) = clearance {
+        return Ok(Written::Blocked(kind));
     }
-    skx_core::apply(artifact, strategy, cache_source).map(Written::Done)
+    let change = skx_core::pending_change(artifact, strategy, cache_source)?;
+    if let Clearance::ClearFirst = clearance {
+        skx_core::remove_owned_dir(artifact.path())?;
+    }
+    let done = skx_core::apply(artifact, strategy, cache_source)?;
+    Ok(Written::Done(done, change))
+}
+
+enum Planned {
+    /// The content's hash, how disk would change, and files adopted.
+    Write(String, Change, Vec<PathBuf>),
+    Blocked(ConflictKind),
+}
+
+/// The dry-run counterpart of [`write_artifact`]. `planned` is the hash of
+/// what this same run would already have written there.
+fn plan_artifact(
+    artifact: &Artifact,
+    strategy: LinkStrategy,
+    ctx: &CompileCtx,
+    state: &StateFile,
+    force: bool,
+    planned: Option<String>,
+) -> skx_core::Result<Planned> {
+    let skill_md = ctx.cache.join("SKILL.md");
+    let cache_source = (strategy == LinkStrategy::Symlink).then_some(skill_md.as_path());
+    let hash = skx_core::fresh_hash(artifact, strategy, cache_source)?;
+    if let Some(planned) = planned {
+        let change = if planned == hash {
+            Change::Unchanged
+        } else {
+            Change::Update
+        };
+        return Ok(Planned::Write(hash, change, Vec::new()));
+    }
+
+    let clearance = clearance(artifact, strategy, cache_source, state, force)?;
+    if let Clearance::Blocked(kind) = clearance {
+        return Ok(Planned::Blocked(kind));
+    }
+    let change = skx_core::pending_change(artifact, strategy, cache_source)?;
+    let mut adopted = skx_core::rehearse(artifact, strategy)?;
+    if let Clearance::ClearFirst = clearance {
+        adopted.clear();
+    }
+    Ok(Planned::Write(hash, change, adopted))
 }
 
 /// What [`remove_artifacts`] did with each record.
@@ -472,7 +584,7 @@ pub struct RemoveReport {
 pub fn remove_artifacts(records: Vec<ArtifactRecord>, force: bool) -> RemoveReport {
     let mut report = RemoveReport::default();
     for record in records {
-        match remove_one(&record, force) {
+        match remove_one(&record, force, false) {
             Ok(Removal::Removed) => report.removed += 1,
             Ok(Removal::Kept) => report.kept.push(record.path),
             Ok(Removal::AlreadyGone) => {}
@@ -488,10 +600,11 @@ enum Removal {
     AlreadyGone,
 }
 
-fn remove_one(record: &ArtifactRecord, force: bool) -> skx_core::Result<Removal> {
+fn remove_one(record: &ArtifactRecord, force: bool, dry_run: bool) -> skx_core::Result<Removal> {
     match skx_core::audit_record(record, None)? {
         DriftStatus::Missing => return Ok(Removal::AlreadyGone),
         DriftStatus::UserModified if !force => return Ok(Removal::Kept),
+        _ if dry_run => return Ok(Removal::Removed),
         _ => {}
     }
     let sub_key = record.sub_key.as_deref().unwrap_or_default();

@@ -559,7 +559,7 @@ fn sync_keeps_a_hand_edited_file_until_forced() {
     assert_eq!(env.read(CURSOR_RULE), "my edit");
 
     // The other targets were still written and are still tracked.
-    let audit = env.ok(&["audit"]);
+    let audit = stdout(&env.skx(&["audit"]));
     assert!(audit.contains("1 issue(s) found"), "{audit}");
 
     env.ok(&["sync", "rust-systems-expert", "--force"]);
@@ -852,7 +852,7 @@ fn turning_a_target_off_removes_it_from_the_agent() {
     env.ok(&["sync"]);
 
     env.add(&["--agent", "claude_code"]);
-    let audit = env.ok(&["audit"]);
+    let audit = stdout(&env.skx(&["audit"]));
     assert!(audit.contains("`skx sync` removes it"), "{audit}");
     let text = env.ok(&["sync"]);
 
@@ -1099,4 +1099,163 @@ fn being_killed_mid_write_does_not_damage_a_shared_file() {
     let text = env.read(".mcp.json");
     assert!(text.contains("mine") && text.contains("rust-analyzer-mcp"));
     assert!(env.ok(&["audit"]).contains("Everything in sync"));
+}
+
+impl TestEnv {
+    /// Runs a `--json` command, returning its exit code and parsed output.
+    fn json(&self, args: &[&str]) -> (i32, serde_json::Value) {
+        let output = self.skx(args);
+        let text = stdout(&output);
+        let value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("skx {args:?}: {e}: {text}{}", stderr(&output)));
+        (output.status.code().unwrap(), value)
+    }
+
+    /// Every path under the test's directory, with the content of files.
+    fn snapshot(&self) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+        fn walk(dir: &Path, into: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.symlink_metadata().unwrap().is_dir() {
+                    into.push((path.clone(), None));
+                    walk(&path, into);
+                } else {
+                    into.push((path.clone(), std::fs::read(&path).ok()));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(self._root.path(), &mut found);
+        found.sort();
+        found
+    }
+}
+
+/// The `change` and `path` of each artifact, in a comparable order.
+fn changes(report: &serde_json::Value) -> Vec<(String, String)> {
+    let mut changes: Vec<_> = report["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            let text = |key: &str| a[key].as_str().unwrap().to_string();
+            (text("path"), text("change"))
+        })
+        .collect();
+    changes.sort();
+    changes
+}
+
+#[test]
+fn exit_codes_tell_drift_from_errors() {
+    let env = setup();
+    let code = |args: &[&str]| env.skx(args).status.code().unwrap();
+    env.add(&[]);
+    assert_eq!(code(&["audit"]), 1, "never synced");
+    assert_eq!(code(&["sync"]), 0);
+    assert_eq!(code(&["audit"]), 0);
+    env.write(CURSOR_RULE, "my edit");
+    assert_eq!(code(&["audit"]), 1, "edited");
+    assert_eq!(code(&["sync"]), 1, "left undone");
+    assert_eq!(code(&["sync", "no-such-skill"]), 2);
+    assert_eq!(code(&["sync", "--no-such-flag"]), 2);
+    env.write("skx.toml", "not toml [");
+    assert_eq!(code(&["audit"]), 2);
+}
+
+#[test]
+fn audit_reports_drift_as_json() {
+    let env = setup();
+    env.add(&[]);
+    env.ok(&["sync"]);
+    let (code, clean) = env.json(&["audit", "--json"]);
+    assert_eq!((code, &clean["clean"]), (0, &true.into()));
+
+    env.write(CURSOR_RULE, "my edit");
+    env.write(".mcp.json", "{ // a comment\n}");
+    let (code, report) = env.json(&["audit", "--json"]);
+    assert_eq!((code, &report["clean"]), (1, &false.into()));
+    let mut found: Vec<_> = report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["target"].as_str().unwrap(), i["status"].as_str().unwrap()))
+        .collect();
+    found.sort_unstable();
+    // The file that can't be parsed doesn't hide the edit.
+    assert_eq!(found, [("cursor", "user_modified"), ("mcp", "error")]);
+}
+
+#[test]
+fn a_dry_run_predicts_the_real_one_and_touches_nothing() {
+    let env = setup();
+    // Something to adopt, something in the way, and a shared file.
+    env.write(&format!("{LINKED}/notes.md"), "mine");
+    env.write(CURSOR_RULE, "my own rule");
+    env.write(COPILOT, "my own notes\n");
+    env.add(&[]);
+
+    let compare = |args: &[&str]| {
+        let before = env.snapshot();
+        let dry: Vec<&str> = args.iter().copied().chain(["--dry-run"]).collect();
+        let (dry_code, mut dry) = env.json(&dry);
+        assert_eq!(env.snapshot(), before, "{args:?} wrote something");
+        let (code, real) = env.json(args);
+        assert_eq!(dry["dry_run"], true);
+        dry["dry_run"] = false.into();
+        assert_eq!((dry_code, dry), (code, real.clone()), "{args:?}");
+        real
+    };
+    let first = compare(&["sync", "--json"]);
+    assert_eq!(first["adopted"][0]["path"], "notes.md");
+    assert_eq!(first["conflicts"][0]["kind"], "foreign");
+    let forced = compare(&["sync", "--json", "--force"]);
+    assert!(
+        changes(&forced)
+            .iter()
+            .any(|(_, change)| change == "update")
+    );
+    compare(&["export", "--json", "--out", "new/bundle"]);
+    env.add(&["--agent", "claude_code"]);
+    let narrowed = compare(&["sync", "--json"]);
+    assert_eq!(narrowed["removed"].as_array().unwrap().len(), 3);
+    compare(&["export", "--json", "--out", "new/bundle"]);
+
+    let settled = compare(&["sync", "--json"]);
+    assert!(
+        changes(&settled)
+            .iter()
+            .all(|(_, change)| change == "unchanged")
+    );
+    let text = env.ok(&["sync", "-n"]);
+    assert!(text.contains("0 to create"), "{text}");
+}
+
+#[test]
+fn a_dry_run_accounts_for_what_the_same_run_would_write() {
+    let env = setup();
+    for name in ["aaa", "bbb"] {
+        let text = format!(
+            "---\nname: {name}\ndescription: d\nmcp_dependencies:\n  - name: shared\n    command: serve\n---\nb\n"
+        );
+        std::fs::write(env.skill_src.join("SKILL.md"), text).unwrap();
+        env.add(&[]);
+    }
+    let (_, dry) = env.json(&["sync", "--json", "--dry-run"]);
+    let (_, real) = env.json(&["sync", "--json"]);
+    assert_eq!(changes(&dry), changes(&real));
+}
+
+#[test]
+fn json_is_printed_even_with_nothing_installed() {
+    let env = setup();
+    let before = env.snapshot();
+    for command in ["sync", "export", "audit", "list", "discover"] {
+        assert_eq!(env.json(&[command, "--json"]).0, 0, "{command}");
+    }
+    assert_eq!(env.snapshot(), before);
+    env.add(&[]);
+    let (_, list) = env.json(&["list", "--json"]);
+    assert_eq!(list["skills"][0]["name"], NAME);
+    assert_eq!(list["skills"][0]["scope"], "local");
 }

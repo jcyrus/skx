@@ -249,9 +249,26 @@ aside, or run `skx sync <name> --force` to replace it.
 | `skx discover [path…]` | —     | Report skills on disk that skx doesn't manage yet, including linked ones and `~/.agents/skills`, plus any it can't parse. Import them with `d` in `skx tui`. |
 | `skx list`          | `skx ls` | List installed skills, their scopes (global/local), and where they came from.  |
 | `skx sync [name…]`  | `skx s`  | Compile installed skills (all by default) through every target they declare — symlink where the format allows, write/merge where it doesn't. Files you edited or wrote yourself are kept and reported, with a non-zero exit; `--force` overwrites them. Anything a skill no longer produces, such as after turning off a target, is removed. |
-| `skx audit`         | —        | Report drift per artifact: not yet synced, in sync, hand-edited, stale (skill changed upstream), or orphaned. |
+| `skx audit`         | —        | Report drift per artifact: not yet synced, hand-edited, stale (skill changed upstream), missing, or orphaned. Exits with 1 if there is any. |
 | `skx export [name…]` | `skx ex` | Compile installed skills into standalone static files under `-o`/`--out` (default `skx-export/`) — always real files, never symlinks, for committing to a repo or feeding to CI. Existing files it didn't export are kept unless you pass `--force`. |
 | `skx tui`           | —        | Open the full-screen interactive TUI dashboard (also the default when `skx` is run with no subcommand). |
+
+### Scripting
+
+| Exit code | Meaning |
+| --------- | ------- |
+| `0` | Everything is as it should be. |
+| `1` | `audit` found drift, or `sync`, `export` or `remove` left something undone. |
+| `2` | skx couldn't do what was asked: bad arguments, no such skill, an unreadable `skx.toml`. |
+
+- `--dry-run` (`-n`) on `sync` and `export` shows what would be created, updated and removed, and writes nothing. It exits as the real run would, so pending changes alone are still `0`; use `skx audit` to detect those. It can't foresee problems that only writing reveals, such as a full disk.
+- `--json` on `list`, `discover`, `audit`, `sync` and `export` prints one JSON object to stdout. When the exit code is `2`, stdout is empty and the error is on stderr.
+
+```bash
+skx audit --json | jq -r '.issues[] | "\(.status)\t\(.path)"'
+```
+
+`audit` compares against what skx recorded on *this* machine, in `.skx/state.toml`. On a fresh checkout nothing is recorded yet, so everything reads as not synced until `skx sync` has run.
 
 Installing from a Git repo or registry URL is on the roadmap, not implemented yet — `skx add` rejects anything that looks like a URL with a clear error rather than failing silently.
 

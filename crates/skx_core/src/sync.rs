@@ -169,14 +169,7 @@ pub fn apply(
             value,
         } => {
             create_parent_dirs(path)?;
-            let existing = read_if_present(path)?.unwrap_or_default();
-            let yaml = serde_yaml::to_value(value).map_err(|source| SkillError::InvalidYaml {
-                path: path.to_path_buf(),
-                source,
-            })?;
-            let merged = yaml_edit::set(&existing, section, key, &yaml)
-                .map_err(|error| yaml_error(path, error))?;
-            write_file(path, merged)?;
+            write_file(path, merge_yaml(path, section, key, value)?)?;
             Ok(WriteResult {
                 content_hash: hash_json(&without_empty(value))?,
                 symlink_target: None,
@@ -333,6 +326,89 @@ pub enum Preflight {
     Modified,
     /// Something skx has no record of writing is in the way.
     Foreign,
+}
+
+/// How [`apply`] would alter the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Nothing is there yet. For a shared file, skx's part of it isn't.
+    Create,
+    Update,
+    /// What's there is already what would be written.
+    Unchanged,
+}
+
+/// Works out what [`apply`] would change, without changing it.
+pub fn pending_change(
+    artifact: &Artifact,
+    strategy: LinkStrategy,
+    cache_source: Option<&Path>,
+) -> Result<Change> {
+    let path = artifact.path();
+    let Ok(metadata) = path.symlink_metadata() else {
+        return Ok(Change::Create);
+    };
+    let is_link = metadata.file_type().is_symlink();
+    let same = match artifact {
+        Artifact::OwnedDir { source, .. } if is_cache_itself(path, source) => true,
+        Artifact::OwnedDir { source, .. } if is_link => {
+            strategy == LinkStrategy::Symlink
+                && std::fs::read_link(path).is_ok_and(|target| target == *source)
+        }
+        // A real directory becomes a link wherever links can be made.
+        Artifact::OwnedDir { source, .. } => {
+            (strategy == LinkStrategy::Compile || cfg!(not(unix)))
+                && path.is_dir()
+                && hash_tree(path)? == hash_tree(source)?
+        }
+        // A standalone file is written in place of a link, not through it.
+        Artifact::OwnedFile { .. } if is_link => {
+            strategy == LinkStrategy::Symlink
+                && std::fs::read_link(path).is_ok_and(|target| Some(&*target) == cache_source)
+        }
+        _ => {
+            let (kind, sub_key) = artifact_kind_and_sub_key(artifact);
+            match current_hash(kind, path, sub_key.as_deref())? {
+                None => return Ok(Change::Create),
+                Some(disk) => disk == fresh_hash(artifact, strategy, cache_source)?,
+            }
+        }
+    };
+    Ok(if same {
+        Change::Unchanged
+    } else {
+        Change::Update
+    })
+}
+
+/// Fails if [`apply`] couldn't merge `artifact` into the file it shares, and
+/// otherwise returns the files `apply` would adopt into the cache. Writes
+/// nothing, so a problem only writing reveals, like a full disk, is missed.
+pub fn rehearse(artifact: &Artifact, strategy: LinkStrategy) -> Result<Vec<PathBuf>> {
+    match artifact {
+        Artifact::OwnedDir { path, source }
+            if strategy == LinkStrategy::Symlink && !is_cache_itself(path, source) =>
+        {
+            return adoptable(path, source);
+        }
+        Artifact::MergeJson {
+            path,
+            pointer,
+            value,
+        } => {
+            merge_json(path, pointer, value)?;
+        }
+        Artifact::MergeYaml {
+            path,
+            section,
+            key,
+            value,
+        } => {
+            merge_yaml(path, section, key, value)?;
+        }
+        _ => {}
+    }
+    Ok(Vec::new())
 }
 
 /// Decides whether writing `artifact` would destroy user content.
@@ -565,9 +641,15 @@ pub fn remove_region(path: &Path, marker: &str) -> Result<()> {
     };
 
     let after_end = end_idx + end_marker.len();
+    let before = &existing[..start_idx];
+    let rest = existing[after_end..].trim_start_matches('\n');
     let mut result = String::with_capacity(existing.len());
-    result.push_str(&existing[..start_idx]);
-    result.push_str(existing[after_end..].trim_start_matches('\n'));
+    result.push_str(match before.strip_suffix('\n') {
+        // Last in the file: drop the blank line that was added before it.
+        Some(tidied) if rest.is_empty() && tidied.ends_with('\n') => tidied,
+        _ => before,
+    });
+    result.push_str(rest);
     write_file(path, result)
 }
 
@@ -768,6 +850,19 @@ fn remove_existing(path: &Path) -> Result<()> {
 /// points at. Existing cache entries always win, so re-running this can't
 /// overwrite the canonical copy with a stale one.
 fn adopt_into_cache(path: &Path, cache: &Path) -> Result<Vec<PathBuf>> {
+    let files = adoptable(path, cache)?;
+    for relative in &files {
+        let destination = cache.join(relative);
+        create_parent_dirs(&destination)?;
+        // The original is deleted after this, and a later run takes anything
+        // already in the cache as saved, so half a file must never be there.
+        copy_file(&path.join(relative), &destination)?;
+    }
+    Ok(files)
+}
+
+/// The files [`adopt_into_cache`] would copy, relative to `path`, sorted.
+fn adoptable(path: &Path, cache: &Path) -> Result<Vec<PathBuf>> {
     // Already a link (or absent) means there is nothing of the user's here.
     let Ok(metadata) = path.symlink_metadata() else {
         return Ok(Vec::new());
@@ -776,7 +871,7 @@ fn adopt_into_cache(path: &Path, cache: &Path) -> Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     }
 
-    let mut adopted = Vec::new();
+    let mut files = Vec::new();
     for entry in walkdir::WalkDir::new(path).min_depth(1).follow_links(false) {
         let entry = entry.map_err(|source| SkillError::Walk {
             path: source.path().unwrap_or(Path::new("")).to_path_buf(),
@@ -786,23 +881,12 @@ fn adopt_into_cache(path: &Path, cache: &Path) -> Result<Vec<PathBuf>> {
             continue;
         }
         let relative = entry.path().strip_prefix(path).unwrap_or(entry.path());
-        let destination = cache.join(relative);
-        if destination.exists() {
-            continue;
+        if !cache.join(relative).exists() {
+            files.push(relative.to_path_buf());
         }
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| SkillError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        // The original is deleted after this, and a later run takes anything
-        // already in the cache as saved, so half a file must never be there.
-        copy_file(entry.path(), &destination)?;
-        adopted.push(relative.to_path_buf());
     }
-    adopted.sort();
-    Ok(adopted)
+    files.sort();
+    Ok(files)
 }
 
 /// Directory equivalent of [`replace_with_symlink`]. Returns `false` when
@@ -980,9 +1064,13 @@ fn merge_region(path: &Path, marker: &str, contents: &str) -> Result<String> {
         let after_end = end_idx + end_marker.len();
         let mut merged = String::with_capacity(existing.len() + block.len());
         merged.push_str(&existing[..start_idx]);
-        merged.push_str(&block);
-        let rest = existing[after_end..].trim_start_matches('\n');
-        merged.push_str(rest);
+        merged.push_str(block.trim_end());
+        // Everything after the block is left exactly as it is, blank lines
+        // included, so that syncing twice changes nothing.
+        match &existing[after_end..] {
+            "" => merged.push('\n'),
+            rest => merged.push_str(rest),
+        }
         Ok(merged)
     } else {
         let mut merged = existing;
@@ -995,6 +1083,16 @@ fn merge_region(path: &Path, marker: &str, contents: &str) -> Result<String> {
         merged.push_str(&block);
         Ok(merged)
     }
+}
+
+/// The YAML config at `path` with `section.key` set to `value`.
+fn merge_yaml(path: &Path, section: &str, key: &str, value: &JsonValue) -> Result<String> {
+    let existing = read_if_present(path)?.unwrap_or_default();
+    let yaml = serde_yaml::to_value(value).map_err(|source| SkillError::InvalidYaml {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    yaml_edit::set(&existing, section, key, &yaml).map_err(|error| yaml_error(path, error))
 }
 
 /// Sets `value` at `pointer` (RFC 6901) inside the JSON document at `path`,
@@ -1607,6 +1705,31 @@ mod tests {
         assert!(written.contains("after"));
         assert!(!written.contains("body"));
         assert!(!written.contains("skx:start"));
+    }
+
+    #[test]
+    fn regions_are_stable_when_rewritten_and_leave_no_trace_when_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copilot-instructions.md");
+        std::fs::write(&path, "mine\n").unwrap();
+        let write = |marker: &str| {
+            let region = Artifact::Region {
+                path: path.clone(),
+                marker: marker.to_string(),
+                contents: "body\n".to_string(),
+            };
+            apply(&region, LinkStrategy::Compile, None).unwrap();
+        };
+        write("a");
+        write("b");
+        let first = std::fs::read_to_string(&path).unwrap();
+        write("a");
+        write("b");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+
+        remove_region(&path, "a").unwrap();
+        remove_region(&path, "b").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
     }
 
     #[test]
