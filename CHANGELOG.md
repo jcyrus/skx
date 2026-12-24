@@ -6,25 +6,42 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
+skx can now update skills from Git, and adding a skill again keeps your edits.
+
 ### Added
 
-- **`skx update`** brings skills installed from Git up to date. `--dry-run`
-  and `--diff` show what would change first. Files you edited are kept unless
-  you pass `--force`, and so is your choice of agents.
+- **`skx update`** brings skills installed from Git up to date:
+
+  ```bash
+  skx update --dry-run --diff   # see what would change, line by line
+  skx update                    # update them all, or name the ones you want
+  ```
+
+  Each skill follows the branch or tag it came from. One installed with
+  `--ref <commit hash>` stays there.
+- If you and the repository both changed a file, `skx update` leaves that skill
+  alone and exits with 1. `--force` takes the repository's version. Your other
+  edits, files you added and your choice of agents are kept.
+
+### Changed
+
+- **`skx add` no longer overwrites your edits** when a skill is already
+  installed, or deletes files you added to it. It follows the same rules as
+  `skx update`, with the same `--force`.
+- `skx add` keeps the agents you chose, even if the skill declares its own.
 
 ### Fixed
 
-- Running `skx add` again no longer overwrites your edits or deletes files you
-  added. If you and the source both changed a file, it leaves the skill alone
-  and exits with 1, unless you pass `--force`. The agents you chose are kept
-  too, even if the skill declares its own.
-- Running `skx add` again now removes files the source has deleted.
+- Adding a skill again removes files that its source has deleted.
 
 ### Upgrading
 
 skx now records what it installs, which it didn't before. The first time you
 add a changed skill again from a local path, it can't tell your edits from the
-source's, so it asks for `--force`.
+source's, so it asks for `--force`. If a script runs `skx add` to refresh local
+skills, add `--force` to it to always take the source's version.
 
 ## [0.2.0] - 2026-12-24
 
