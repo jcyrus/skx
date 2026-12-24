@@ -10,13 +10,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use skx_core::{
-    Contents, GitOrigin, Manifest, ManifestEntry, RemoteSource, Skill, manifest_path, printable,
+    Contents, GitOrigin, Installed, Manifest, ManifestEntry, Record, RemoteSource, Skill,
+    fingerprint, manifest_path, printable,
 };
 use tempfile::TempDir;
 
-use super::{
-    AddRequest, Outcome, RunMode, choose_skills, fingerprint, mcp_commands, print_json, slashed,
-};
+use super::{AddRequest, Outcome, RunMode, choose_skills, mcp_commands, print_json, slashed};
 
 /// What became of one skill.
 enum Status {
@@ -175,6 +174,7 @@ impl Checkout {
             reference: None,
             skills: vec![name.to_string()],
             all: false,
+            force: false,
         };
         choose_skills(&self.dir, &request)
             .ok()
@@ -185,27 +185,43 @@ impl Checkout {
 }
 
 /// A version of a skill as installing it would leave it.
-struct Staged {
+pub(super) struct Staged {
     _temp: TempDir,
-    dir: PathBuf,
-    skill: Skill,
+    pub dir: PathBuf,
+    pub skill: Skill,
     files: BTreeMap<String, String>,
+    pub record: Record,
+    pub copied: Installed,
 }
 
 impl Staged {
-    fn new(skill_md: &Path) -> Result<Self> {
+    pub fn new(skill_md: &Path, contents: Contents) -> Result<Self> {
         let temp = tempfile::tempdir().context("could not create a temporary directory")?;
         let dir = temp.path().join("skill");
         // The same rules as `skx add` for what belongs to a skill, and the
         // same refusal to follow links out of it.
-        skx_core::install_skill(skill_md, None, &dir, Contents::WholeDirectory)?;
+        let copied = skx_core::install_skill(skill_md, None, &dir, contents)?;
         Ok(Self {
             skill: skx_core::load_skill(&dir.join("SKILL.md"))?,
             files: fingerprint(&dir),
+            record: Record::of(&dir),
+            copied,
             dir,
             _temp: temp,
         })
     }
+}
+
+/// The version of `entry` that is installed, as its repository had it.
+pub(super) fn installed_version(entry: &ManifestEntry) -> Option<Record> {
+    let origin = entry.git.as_ref()?;
+    let checkout = fetch(&entry.source, Some(&origin.commit)).ok()?;
+    let skill_md = checkout.skill_at(origin.path.as_deref())?;
+    Some(
+        Staged::new(&skill_md, Contents::WholeDirectory)
+            .ok()?
+            .record,
+    )
 }
 
 /// One skill to update.
@@ -247,13 +263,13 @@ impl Job<'_> {
         let new_md = latest.find(&entry.name, origin.path.as_deref())?;
         let new_dir = new_md.parent().unwrap_or(&latest.dir);
         let new_path = slashed(new_dir.strip_prefix(&latest.dir).unwrap_or(new_dir));
-        let new = Staged::new(&new_md)?;
+        let new = Staged::new(&new_md, Contents::WholeDirectory)?;
         // Unavailable if the repository's history was rewritten.
         let old = checkouts
             .get(&entry.source, Some(&origin.commit))
             .ok()
             .and_then(|checkout| checkout.skill_at(origin.path.as_deref()))
-            .and_then(|skill_md| Staged::new(&skill_md).ok());
+            .and_then(|skill_md| Staged::new(&skill_md, Contents::WholeDirectory).ok());
 
         let installed = fingerprint(self.dest);
         let none = BTreeMap::new();
@@ -355,6 +371,7 @@ impl Job<'_> {
             }
         }
         apply(&result.changes, &new.dir, self.dest)?;
+        new.record.save(self.dest)?;
         let recorded = ManifestEntry {
             version: new.skill.frontmatter.effective_version().to_string(),
             git: Some(GitOrigin {
@@ -381,53 +398,11 @@ fn same_but_targets(a: &Skill, b: &Skill) -> bool {
     bare(a) == bare(b) && a.body.trim() == b.body.trim()
 }
 
-/// Clears `leftovers`, entries of the installed copy at `dest` that the
-/// version just installed over it doesn't have. Returns those it kept
-/// because they might be the user's.
-///
-/// `previous` is where the copy it replaced came from. Without that there is
-/// nothing to say who put them there.
-pub(super) fn clear_leftovers(
-    dest: &Path,
-    leftovers: &[String],
-    previous: Option<&ManifestEntry>,
-) -> Result<Vec<String>> {
-    if leftovers.is_empty() {
-        return Ok(Vec::new());
-    }
-    let old = previous.and_then(|entry| {
-        let origin = entry.git.as_ref()?;
-        let checkout = fetch(&entry.source, Some(&origin.commit)).ok()?;
-        Staged::new(&checkout.skill_at(origin.path.as_deref())?).ok()
-    });
-    let Some(old) = old else {
-        return Ok(leftovers.to_vec());
-    };
-    let mut unwanted = BTreeMap::new();
-    let mut kept = Vec::new();
-    for (file, hash) in fingerprint(dest) {
-        let top = file.split('/').next().unwrap_or(&file);
-        if !leftovers.iter().any(|name| name == top) {
-            continue;
-        }
-        match old.files.get(&file) {
-            Some(was) if *was == hash => {
-                unwanted.insert(file, "removed");
-            }
-            Some(_) => kept.push(file),
-            // Never part of the skill, so there is nothing to say about it.
-            None => {}
-        }
-    }
-    apply(&unwanted, &old.dir, dest)?;
-    Ok(kept)
-}
-
 /// Makes `changes` in `dest`, leaving everything else there alone.
 ///
 /// Each file is replaced whole. If this stops partway, running it again
 /// finishes the job: files already at the new version aren't seen as edits.
-fn apply(changes: &BTreeMap<String, &str>, from: &Path, dest: &Path) -> Result<()> {
+pub(super) fn apply(changes: &BTreeMap<String, &str>, from: &Path, dest: &Path) -> Result<()> {
     // Removals first, since a directory can take the place of a file.
     for file in changes
         .iter()

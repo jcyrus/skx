@@ -76,6 +76,9 @@ enum Command {
         /// Install every skill found.
         #[arg(long, conflicts_with = "skills")]
         all: bool,
+        /// Replace files you edited in a skill that's already installed.
+        #[arg(long)]
+        force: bool,
     },
     /// Update skills installed from Git to the newest version of the branch
     /// or tag they came from.
@@ -181,6 +184,7 @@ fn run(cli: Cli) -> commands::Outcome {
             reference,
             skills,
             all,
+            force,
         }) => commands::add(
             &root,
             &home_dir()?,
@@ -191,6 +195,7 @@ fn run(cli: Cli) -> commands::Outcome {
                 reference,
                 skills,
                 all,
+                force,
             },
         ),
         Some(Command::Update { names, diff, run }) => {

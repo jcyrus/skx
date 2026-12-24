@@ -14,9 +14,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Adding a skill from Git again no longer leaves behind top-level files and
-  folders that its repository has deleted, unless you edited them. From a local
-  path, `skx add` can't tell those from yours, so it keeps them and says which.
+- Running `skx add` again no longer overwrites your edits or deletes files you
+  added. If you and the source both changed a file, it leaves the skill alone
+  and exits with 1, unless you pass `--force`. The agents you chose are kept
+  too, even if the skill declares its own.
+- Running `skx add` again now removes files the source has deleted.
+
+### Upgrading
+
+skx now records what it installs, which it didn't before. The first time you
+add a changed skill again from a local path, it can't tell your edits from the
+source's, so it asks for `--force`.
 
 ## [0.2.0] - 2026-12-24
 

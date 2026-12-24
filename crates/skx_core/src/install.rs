@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{Result, SkillError};
+use crate::parser::load_skill;
+use crate::record::{Record, hash_targets};
 
 /// How much of the directory around a `SKILL.md` belongs to the skill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +23,7 @@ pub enum Contents {
 
 impl Contents {
     /// Whether an entry called `name` beside `SKILL.md` can be content.
-    fn covers(self, name: &str) -> bool {
+    pub fn covers(self, name: &str) -> bool {
         match self {
             // Hidden entries are tool config, or secrets like `.env`.
             Self::WholeDirectory => name != "SKILL.md" && !name.starts_with('.'),
@@ -45,6 +47,11 @@ const JUNK: &[&str] = &[
     "venv",
 ];
 
+/// Whether an entry called `name` is never part of a skill.
+pub fn is_junk(name: &str) -> bool {
+    JUNK.contains(&name)
+}
+
 /// What [`install_skill`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Installed {
@@ -53,10 +60,6 @@ pub struct Installed {
     /// Symlinks not followed, relative to the skill: they lead outside it,
     /// loop, or are broken. Worth reporting, since the body may use them.
     pub skipped_links: Vec<PathBuf>,
-    /// Names in the installed copy that the source doesn't have, sorted.
-    /// Either an earlier version brought them or the user did; this can't
-    /// tell which, so they are left for the caller to deal with.
-    pub leftovers: Vec<String>,
 }
 
 /// Installs the skill at `skill_md` into `dest`.
@@ -128,16 +131,16 @@ pub fn install_skill(
     let to = dest.join("SKILL.md");
     io(&to, std::fs::rename(&staged_md, &to))?;
 
-    for entry in io(dest, std::fs::read_dir(dest))? {
-        let name = io(dest, entry)?.file_name().to_string_lossy().into_owned();
-        if contents.covers(&name)
-            && !JUNK.contains(&name.as_str())
-            && !installed.bundled.contains(&name)
-        {
-            installed.leftovers.push(name);
-        }
+    // What the source had, before the caller changed its frontmatter.
+    let mut record = Record::of(dest);
+    record.files.retain(|file, _| {
+        let top = file.split('/').next().unwrap_or(file);
+        top == "SKILL.md" || installed.bundled.iter().any(|name| name == top)
+    });
+    if let Ok(original) = load_skill(skill_md) {
+        record.targets = hash_targets(&original);
     }
-    installed.leftovers.sort();
+    record.save(dest)?;
     Ok(installed)
 }
 

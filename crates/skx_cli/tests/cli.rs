@@ -604,8 +604,14 @@ fn adding_from_a_source_that_links_into_the_cache_keeps_the_linked_files() {
     env.add(&[]);
 
     assert_eq!(env.read(&format!("{CACHED}/scripts/run.sh")), "echo hi");
-    let leftovers = std::fs::read_dir(env.workspace.join(".skx/skills")).unwrap();
-    assert_eq!(leftovers.count(), 1, "staging must be cleaned up");
+    let staging = std::fs::read_dir(env.workspace.join(".skx/skills"))
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with(".staging")
+        })
+        .count();
+    assert_eq!(staging, 0, "staging must be cleaned up");
 }
 
 #[test]
@@ -1461,8 +1467,8 @@ fn a_repository_cannot_reach_files_outside_itself() {
     let output = env.skx(&["add", &repo.url(), "--all"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stderr(&output).contains("skipped references"));
-    let installed = env.workspace.join(".skx/skills");
-    assert_eq!(std::fs::read_dir(installed).unwrap().count(), 1);
+    let (_, list) = env.json(&["list", "--json"]);
+    assert_eq!(list["skills"].as_array().unwrap().len(), 1);
     assert!(!env.workspace.join(".skx/skills/fine/references").exists());
 }
 
@@ -1762,22 +1768,146 @@ fn adding_again_clears_what_the_repository_deleted_and_nothing_else() {
     assert!(!text.contains("mine.md"), "{text}");
 }
 
-#[test]
-fn adding_again_from_a_path_names_leftovers_without_deleting_them() {
+/// As if an skx that kept no records had installed everything.
+fn forget_records(env: &TestEnv) {
+    std::fs::remove_dir_all(env.workspace.join(".skx/skills/.records")).unwrap();
+}
+
+fn setup_local() -> TestEnv {
     let env = setup();
     env.write(
         "src/pdf/SKILL.md",
         "---\nname: pdf\ndescription: d\n---\nb\n",
     );
-    env.write("src/pdf/extra/a.md", "one");
-    env.ok(&["add", "src/pdf"]);
-    std::fs::remove_dir_all(env.workspace.join("src/pdf/extra")).unwrap();
-    // Python leaves these behind; they're nobody's to worry about.
-    env.write(&format!("{PDF}/__pycache__/x.pyc"), "x");
+    env.write("src/pdf/scripts/run.sh", "one\n");
+    env.write("src/pdf/scripts/old.sh", "one\n");
+    env.write("src/pdf/extra/a.md", "one\n");
+    env.ok(&["add", "src/pdf", "--agent", "claude_code"]);
+    env
+}
 
+#[test]
+fn adding_again_from_a_path_keeps_your_edits_until_forced() {
+    let env = setup_local();
+    let run = format!("{PDF}/scripts/run.sh");
+    env.write(&run, "mine\n");
+    env.write(&format!("{PDF}/scripts/mine.sh"), "mine\n");
+    std::fs::remove_file(env.workspace.join("src/pdf/scripts/old.sh")).unwrap();
+    std::fs::remove_dir_all(env.workspace.join("src/pdf/extra")).unwrap();
+
+    // The source left the edited file alone, so nothing is in conflict.
     let text = env.ok(&["add", "src/pdf"]);
-    assert!(text.contains("Kept extra in"), "{text}");
-    assert_eq!(env.read(&format!("{PDF}/extra/a.md")), "one");
-    std::fs::remove_dir_all(env.workspace.join(PDF).join("extra")).unwrap();
-    assert!(!env.ok(&["add", "src/pdf"]).contains("Kept"));
+    assert!(
+        text.contains("Kept your changes to scripts/run.sh"),
+        "{text}"
+    );
+    assert_eq!(env.read(&run), "mine\n");
+    assert!(!env.workspace.join(PDF).join("scripts/old.sh").exists());
+    assert!(!env.workspace.join(PDF).join("extra").exists());
+
+    env.write("src/pdf/scripts/run.sh", "two\n");
+    let before = env.snapshot();
+    let output = env.skx(&["add", "src/pdf"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("not replaced"));
+    assert_eq!(env.snapshot(), before);
+
+    env.ok(&["add", "src/pdf", "--force"]);
+    assert_eq!(env.read(&run), "two\n");
+    // Not the skill's to replace, forced or not.
+    assert_eq!(env.read(&format!("{PDF}/scripts/mine.sh")), "mine\n");
+
+    // A file that went missing comes back.
+    std::fs::remove_file(env.workspace.join(&run)).unwrap();
+    env.ok(&["add", "src/pdf"]);
+    assert_eq!(env.read(&run), "two\n");
+}
+
+#[test]
+fn an_edited_skill_can_still_be_given_other_agents() {
+    let env = setup_local();
+    let file = format!("{PDF}/SKILL.md");
+    env.write(&file, &env.read(&file).replace("\nb\n", "\nmy rule\n"));
+    env.ok(&["add", "src/pdf", "--agent", "cursor"]);
+    let text = env.read(&file);
+    assert!(
+        text.contains("my rule") && text.contains("cursor"),
+        "{text}"
+    );
+    assert!(!text.contains("claude_code"), "{text}");
+}
+
+#[test]
+fn adding_again_keeps_agents_the_user_chose_over_the_authors() {
+    let env = setup();
+    let skill = |body: &str| {
+        let text =
+            format!("---\nname: pdf\ndescription: d\ntargets:\n  cursor: {{}}\n---\n{body}\n");
+        env.write("src/pdf/SKILL.md", &text);
+    };
+    skill("one");
+    env.ok(&["add", "src/pdf", "--agent", "claude_code"]);
+    skill("two");
+    env.ok(&["add", "src/pdf"]);
+    let text = env.read(&format!("{PDF}/SKILL.md"));
+    assert!(
+        text.contains("two") && text.contains("claude_code"),
+        "{text}"
+    );
+    env.ok(&["add", "src/pdf", "--force"]);
+    assert!(env.read(&format!("{PDF}/SKILL.md")).contains("cursor"));
+}
+
+#[test]
+fn skills_from_before_records_are_handled_with_care() {
+    let env = setup_local();
+    forget_records(&env);
+    std::fs::remove_dir_all(env.workspace.join("src/pdf/extra")).unwrap();
+    env.write(&format!("{PDF}/__pycache__/x.pyc"), "x");
+    let text = env.ok(&["add", "src/pdf"]);
+    assert!(text.contains("Kept extra/a.md in"), "{text}");
+    assert!(!text.contains("__pycache__"), "{text}");
+
+    forget_records(&env);
+    env.write("src/pdf/scripts/run.sh", "two\n");
+    let output = env.skx(&["add", "src/pdf"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("before skx kept a record"));
+    env.ok(&["add", "src/pdf", "--force"]);
+    // From here on there is a record, so changes in the source just work.
+    env.write("src/pdf/scripts/run.sh", "three\n");
+    env.ok(&["add", "src/pdf"]);
+
+    // From Git, the installed commit can be asked instead.
+    let (env, repo, _) = setup_updatable();
+    forget_records(&env);
+    env.write(&format!("{PDF}/scripts/run.sh"), "mine\n");
+    repo.write("skills/pdf/notes.md", "two\n");
+    repo.commit();
+    let text = env.ok(&["add", &repo.url()]);
+    assert!(
+        text.contains("Kept your changes to scripts/run.sh"),
+        "{text}"
+    );
+    assert_eq!(env.read(&format!("{PDF}/notes.md")), "two\n");
+}
+
+#[test]
+fn edits_kept_by_an_update_are_still_edits_to_a_later_add() {
+    let (env, repo, _) = setup_updatable();
+    env.write(&format!("{PDF}/notes.md"), "mine\n");
+    repo.write("skills/pdf/scripts/run.sh", "two\n");
+    repo.commit();
+    env.ok(&["update"]);
+    env.ok(&["add", &repo.url()]);
+    assert_eq!(env.read(&format!("{PDF}/notes.md")), "mine\n");
+
+    repo.write("skills/pdf/notes.md", "two\n");
+    repo.commit();
+    assert_eq!(env.skx(&["add", &repo.url()]).status.code(), Some(1));
+    assert_eq!(env.read(&format!("{PDF}/notes.md")), "mine\n");
+
+    env.ok(&["remove", "pdf"]);
+    let records = env.workspace.join(".skx/skills/.records");
+    assert_eq!(std::fs::read_dir(records).unwrap().count(), 0);
 }

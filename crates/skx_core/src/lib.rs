@@ -18,6 +18,7 @@ pub mod install;
 pub mod manifest;
 pub mod model;
 pub mod parser;
+pub mod record;
 pub mod state;
 pub mod sync;
 mod yaml_edit;
@@ -31,10 +32,11 @@ pub use discover::{
 pub use error::{Result, SkillError};
 pub use fsutil::write_file;
 pub use git::{GitOrigin, RemoteSource, diff_dirs, printable};
-pub use install::{Contents, Installed, install_skill};
+pub use install::{Contents, Installed, install_skill, is_junk};
 pub use manifest::{Manifest, ManifestEntry, manifest_path};
 pub use model::{Frontmatter, McpDependency, McpEntry, Scope, Skill, SkillName, unknown_targets};
 pub use parser::{discover_skills, load_skill, parse_skill, render_skill, split_frontmatter};
+pub use record::{Record, fingerprint, hash_targets};
 pub use state::{
     ArtifactKind, ArtifactRecord, StateFile, artifact_kind_and_sub_key, hash_content, state_path,
 };
