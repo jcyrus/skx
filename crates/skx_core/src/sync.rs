@@ -10,6 +10,7 @@ use serde_json::Value as JsonValue;
 
 use crate::artifact::{Artifact, LinkStrategy};
 use crate::error::{Result, SkillError};
+use crate::fsutil::{copy_file, write_file};
 use crate::parser::load_skill;
 use crate::state::{ArtifactKind, ArtifactRecord, artifact_kind_and_sub_key, hash_content};
 use crate::yaml_edit::{self, EditError};
@@ -65,10 +66,7 @@ pub fn apply(
                         // drift detection honest: the artifact is now a
                         // plain file, so it must be audited by content hash
                         // rather than by where a link points.
-                        std::fs::write(path, &resolved).map_err(|source| SkillError::Io {
-                            path: path.to_path_buf(),
-                            source,
-                        })?;
+                        write_file(path, &resolved)?;
                     }
                     Ok(WriteResult {
                         content_hash: hash_content(&resolved),
@@ -78,10 +76,7 @@ pub fn apply(
                 }
                 LinkStrategy::Compile => {
                     replace_with_file(path)?;
-                    std::fs::write(path, contents).map_err(|source| SkillError::Io {
-                        path: path.to_path_buf(),
-                        source,
-                    })?;
+                    write_file(path, contents)?;
                     Ok(WriteResult {
                         content_hash: hash_content(contents.as_bytes()),
                         symlink_target: None,
@@ -97,10 +92,7 @@ pub fn apply(
         } => {
             create_parent_dirs(path)?;
             let merged = merge_region(path, marker, contents)?;
-            std::fs::write(path, &merged).map_err(|source| SkillError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            write_file(path, &merged)?;
             // Hash the same normalized text `merge_region` actually embeds
             // (trailing whitespace trimmed) — not the raw `contents` — so
             // this matches what `read_current_bytes` extracts back out on
@@ -163,10 +155,7 @@ pub fn apply(
             let merged = merge_json(path, pointer, value)?;
             let bytes = serde_json::to_vec_pretty(&merged)
                 .map_err(|source| SkillError::SerializeJson { source })?;
-            std::fs::write(path, &bytes).map_err(|source| SkillError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            write_file(path, &bytes)?;
             Ok(WriteResult {
                 content_hash: hash_json(value)?,
                 symlink_target: None,
@@ -187,10 +176,7 @@ pub fn apply(
             })?;
             let merged = yaml_edit::set(&existing, section, key, &yaml)
                 .map_err(|error| yaml_error(path, error))?;
-            std::fs::write(path, merged).map_err(|source| SkillError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            write_file(path, merged)?;
             Ok(WriteResult {
                 content_hash: hash_json(&without_empty(value))?,
                 symlink_target: None,
@@ -582,10 +568,7 @@ pub fn remove_region(path: &Path, marker: &str) -> Result<()> {
     let mut result = String::with_capacity(existing.len());
     result.push_str(&existing[..start_idx]);
     result.push_str(existing[after_end..].trim_start_matches('\n'));
-    std::fs::write(path, result).map_err(|source| SkillError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+    write_file(path, result)
 }
 
 /// Removes the value at `pointer` (RFC 6901) from the JSON document at
@@ -627,10 +610,7 @@ pub fn remove_json_pointer(path: &Path, pointer: &str) -> Result<()> {
 
     let bytes =
         serde_json::to_vec_pretty(&root).map_err(|source| SkillError::SerializeJson { source })?;
-    std::fs::write(path, bytes).map_err(|source| SkillError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+    write_file(path, bytes)
 }
 
 /// Removes `section/key` (see [`ArtifactRecord::sub_key`]) from the YAML
@@ -642,10 +622,7 @@ pub fn remove_yaml_entry(path: &Path, sub_key: &str) -> Result<()> {
     let (section, key) = split_yaml_key(sub_key);
     let edited =
         yaml_edit::remove(&existing, section, key).map_err(|error| yaml_error(path, error))?;
-    std::fs::write(path, edited).map_err(|source| SkillError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+    write_file(path, edited)
 }
 
 fn split_yaml_key(sub_key: &str) -> (&str, &str) {
@@ -819,10 +796,9 @@ fn adopt_into_cache(path: &Path, cache: &Path) -> Result<Vec<PathBuf>> {
                 source,
             })?;
         }
-        std::fs::copy(entry.path(), &destination).map_err(|source| SkillError::Io {
-            path: destination.clone(),
-            source,
-        })?;
+        // The original is deleted after this, and a later run takes anything
+        // already in the cache as saved, so half a file must never be there.
+        copy_file(entry.path(), &destination)?;
         adopted.push(relative.to_path_buf());
     }
     adopted.sort();

@@ -65,6 +65,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A crash or full disk while skx was writing could leave a file cut short,
+  including shared ones like `.mcp.json` and Goose's `config.yaml`. Files are
+  now replaced whole or not at all, keeping their permissions and any symlink.
+- An interruption while moving your files into the skill cache could lose one.
+- Updated dependencies with known vulnerabilities (`serde_json`,
+  `pulldown-cmark`), and replaced the unmaintained `serde_yaml`.
 - MCP servers were written where nothing read them. A workspace skill's now go
   to the root `.mcp.json`, which Copilot in VS Code and Claude Code read, and a
   global skill's to Goose's `config.yaml` if Goose is set up. The next

@@ -12,6 +12,7 @@ pub mod cache;
 pub mod config;
 pub mod discover;
 pub mod error;
+mod fsutil;
 pub mod install;
 pub mod manifest;
 pub mod model;
@@ -27,6 +28,7 @@ pub use discover::{
     DiscoveredSkill, FoundIn, Scan, default_pick, group_by_name, scan_for_unmanaged_skills,
 };
 pub use error::{Result, SkillError};
+pub use fsutil::write_file;
 pub use install::{Contents, Installed, install_skill};
 pub use manifest::{Manifest, ManifestEntry, manifest_path};
 pub use model::{Frontmatter, McpDependency, McpEntry, Scope, Skill, SkillName, unknown_targets};

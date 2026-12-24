@@ -1014,7 +1014,7 @@ impl App {
             return;
         };
         match skx_core::render_skill(skill) {
-            Ok(rendered) => match std::fs::write(&path, rendered) {
+            Ok(rendered) => match skx_core::write_file(&path, rendered) {
                 Ok(()) => {
                     let verb = if now_declared { "enabled" } else { "disabled" };
                     let name = loaded.entry.name.clone();

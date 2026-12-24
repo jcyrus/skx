@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SkillError};
+use crate::fsutil::write_file;
 use crate::model::Scope;
 
 /// Where the project-level manifest lives, given a workspace root. Shared
@@ -82,10 +83,7 @@ impl Manifest {
                 source,
             })?;
         }
-        std::fs::write(path, raw).map_err(|source| SkillError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+        write_file(path, raw)
     }
 
     pub fn get(&self, name: &str) -> Option<&ManifestEntry> {
