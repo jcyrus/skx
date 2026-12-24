@@ -381,6 +381,48 @@ fn same_but_targets(a: &Skill, b: &Skill) -> bool {
     bare(a) == bare(b) && a.body.trim() == b.body.trim()
 }
 
+/// Clears `leftovers`, entries of the installed copy at `dest` that the
+/// version just installed over it doesn't have. Returns those it kept
+/// because they might be the user's.
+///
+/// `previous` is where the copy it replaced came from. Without that there is
+/// nothing to say who put them there.
+pub(super) fn clear_leftovers(
+    dest: &Path,
+    leftovers: &[String],
+    previous: Option<&ManifestEntry>,
+) -> Result<Vec<String>> {
+    if leftovers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let old = previous.and_then(|entry| {
+        let origin = entry.git.as_ref()?;
+        let checkout = fetch(&entry.source, Some(&origin.commit)).ok()?;
+        Staged::new(&checkout.skill_at(origin.path.as_deref())?).ok()
+    });
+    let Some(old) = old else {
+        return Ok(leftovers.to_vec());
+    };
+    let mut unwanted = BTreeMap::new();
+    let mut kept = Vec::new();
+    for (file, hash) in fingerprint(dest) {
+        let top = file.split('/').next().unwrap_or(&file);
+        if !leftovers.iter().any(|name| name == top) {
+            continue;
+        }
+        match old.files.get(&file) {
+            Some(was) if *was == hash => {
+                unwanted.insert(file, "removed");
+            }
+            Some(_) => kept.push(file),
+            // Never part of the skill, so there is nothing to say about it.
+            None => {}
+        }
+    }
+    apply(&unwanted, &old.dir, dest)?;
+    Ok(kept)
+}
+
 /// Makes `changes` in `dest`, leaving everything else there alone.
 ///
 /// Each file is replaced whole. If this stops partway, running it again

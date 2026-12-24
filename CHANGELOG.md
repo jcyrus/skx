@@ -12,6 +12,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `--diff` show what would change first. Files you edited are kept unless
   you pass `--force`, and so is your choice of agents.
 
+### Fixed
+
+- Adding a skill from Git again no longer leaves behind top-level files and
+  folders that its repository has deleted, unless you edited them. From a local
+  path, `skx add` can't tell those from yours, so it keeps them and says which.
+
 ## [0.2.0] - 2026-12-24
 
 skx can now install skills straight from Git repositories.
