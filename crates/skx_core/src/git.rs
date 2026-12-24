@@ -223,6 +223,42 @@ impl RemoteSource {
     }
 }
 
+/// The differences between two directories as a patch, safe to print.
+pub fn diff_dirs(old: &Path, new: &Path) -> Result<String> {
+    let failed = |message: String| SkillError::Git {
+        url: "the differences".to_string(),
+        message,
+    };
+    let output = Command::new("git")
+        .args(["-c", "core.quotePath=false", "diff", "--no-index"])
+        // The user's settings could make this run other programs.
+        .args(["--no-ext-diff", "--no-textconv", "--no-color", "--"])
+        .args([old, new])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| failed(format!("could not run git: {e}")))?;
+    // 1 means that there are some.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(failed(printable(&String::from_utf8_lossy(&output.stderr))));
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    // Where the two happen to be is noise.
+    for dir in [old, new] {
+        let dir = dir.to_string_lossy().replace('\\', "/");
+        text = text.replace(&format!("{}/", dir.trim_start_matches('/')), "");
+    }
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let parts: Vec<String> = line.split('\t').map(printable).collect();
+            parts.join("\t")
+        })
+        .collect();
+    Ok(lines.join("\n"))
+}
+
 fn invalid(source: &str, reason: &str) -> SkillError {
     SkillError::InvalidSource {
         source_text: source.to_string(),

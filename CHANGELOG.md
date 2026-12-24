@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`skx update`** brings skills installed from Git up to date. `--dry-run`
+  and `--diff` show what would change first. Files you edited are kept unless
+  you pass `--force`, and so is your choice of agents.
+
 ## [0.2.0] - 2026-12-24
 
 skx can now install skills straight from Git repositories.

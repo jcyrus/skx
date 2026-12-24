@@ -25,7 +25,7 @@ struct Cli {
     theme: Option<String>,
 }
 
-/// Options shared by `sync` and `export`.
+/// Options shared by `sync`, `update` and `export`.
 #[derive(Args)]
 struct RunArgs {
     /// Overwrite files that were edited by hand or not written by skx.
@@ -76,6 +76,18 @@ enum Command {
         /// Install every skill found.
         #[arg(long, conflicts_with = "skills")]
         all: bool,
+    },
+    /// Update skills installed from Git to the newest version of the branch
+    /// or tag they came from.
+    #[command(alias = "up")]
+    Update {
+        /// Only update these skills (default: all of them).
+        names: Vec<String>,
+        /// Show what changed in each file.
+        #[arg(long)]
+        diff: bool,
+        #[command(flatten)]
+        run: RunArgs,
     },
     /// Cleanly remove a skill and unlink across all target agent configs.
     #[command(alias = "rm")]
@@ -181,6 +193,9 @@ fn run(cli: Cli) -> commands::Outcome {
                 all,
             },
         ),
+        Some(Command::Update { names, diff, run }) => {
+            commands::update(&root, &home_dir()?, &names, run.mode(), diff)
+        }
         Some(Command::Remove {
             name,
             global,

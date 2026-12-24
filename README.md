@@ -97,11 +97,23 @@ Your choice is kept when you `add` the skill again to update it.
 
 #### Installing from Git
 
-- `skx.toml` records the exact commit installed. Nothing updates by itself: run the same `skx add` again to update, and skx lists the files that changed. `--ref` picks a branch, tag or full commit hash.
+- `skx.toml` records the exact commit installed, and nothing updates by itself. `--ref` picks a branch, tag or full commit hash.
 - If a repository has several skills, `skx add` lists them and stops. Choose with `--skill one,two`, or `--all`.
 - It uses your own `git`, so private repositories work if `git` can already reach them.
-- **Read a skill before you sync it.** Agents follow what it says, and it can set up MCP servers, whose commands `skx add` shows you. Updating a skill that's already synced takes effect at once in agents that link to it.
+- **Read a skill before you sync it.** Agents follow what it says, and it can set up MCP servers, whose commands `skx add` shows you.
 - A repository can't replace a skill you installed from somewhere else, and links leading out of it aren't followed.
+
+#### Updating
+
+```bash
+skx update --dry-run --diff   # see what would change, line by line
+skx update                    # update every skill installed from Git
+skx update pdf                # or just one
+```
+
+- Look before you update: agents that link to a skill, like Claude Code, read the new version at once. Cursor and Copilot get it at the next `skx sync`.
+- If you and the repository both changed a file, skx leaves that skill alone and exits with 1. `--force` takes the repository's version. Other edits, files you added, and your choice of agents are kept.
+- A skill follows the branch or tag it came from. One installed with `--ref <commit hash>` stays there.
 
 ### 3. Compile it into your agent configs
 
@@ -270,6 +282,7 @@ aside, or run `skx sync <name> --force` to replace it.
 | Command             | Alias    | Description                                                                    |
 | ------------------- | -------- | ------------------------------------------------------------------------------ |
 | `skx add <source>`   | `skx a`  | Install skills from a Git repository or a local path. `--skill` or `--all` chooses among several, and `--ref` picks a branch, tag or commit. `--agent claude_code,cursor` compiles it for exactly those agents, whatever it declares. `-g`/`--global` installs into the shared cache instead of this workspace. |
+| `skx update [name…]` | `skx up` | Update skills installed from Git (all by default) to the newest version of their branch or tag. `--dry-run` previews, `--diff` shows the changed lines, and files you edited are kept unless you pass `--force`. |
 | `skx remove <name>` | `skx rm` | Unlink every artifact the skill produced, strip it from shared files, and remove it from the cache and manifest. A global skill is only deregistered from this workspace; add `-g`/`--global` to delete it everywhere. Hand-edited files are kept unless you pass `--force`. |
 | `skx discover [path…]` | —     | Report skills on disk that skx doesn't manage yet, including linked ones and `~/.agents/skills`, plus any it can't parse. Import them with `d` in `skx tui`. |
 | `skx list`          | `skx ls` | List installed skills, their scopes (global/local), and where they came from.  |
@@ -286,8 +299,8 @@ aside, or run `skx sync <name> --force` to replace it.
 | `1` | `audit` found drift, or `sync`, `export` or `remove` left something undone. |
 | `2` | skx couldn't do what was asked: bad arguments, no such skill, an unreadable `skx.toml`. |
 
-- `--dry-run` (`-n`) on `sync` and `export` shows what would be created, updated and removed, and writes nothing. It exits as the real run would, so pending changes alone are still `0`; use `skx audit` to detect those. It can't foresee problems that only writing reveals, such as a full disk.
-- `--json` on `list`, `discover`, `audit`, `sync` and `export` prints one JSON object to stdout. When the exit code is `2`, stdout is empty and the error is on stderr.
+- `--dry-run` (`-n`) on `sync`, `update` and `export` shows what would be created, updated and removed, and writes nothing. It exits as the real run would, so pending changes alone are still `0`; use `skx audit` to detect those. It can't foresee problems that only writing reveals, such as a full disk.
+- `--json` on `list`, `discover`, `audit`, `sync`, `update` and `export` prints one JSON object to stdout. When the exit code is `2`, stdout is empty and the error is on stderr.
 
 ```bash
 skx audit --json | jq -r '.issues[] | "\(.status)\t\(.path)"'

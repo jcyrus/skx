@@ -28,6 +28,9 @@ macro_rules! say {
     }};
 }
 
+mod update;
+pub use update::update;
+
 /// Whether everything asked for is as it should be. `false` is an answer,
 /// not an error: `main` turns it into exit code 1, and errors into 2.
 pub type Outcome = Result<bool>;
@@ -434,6 +437,23 @@ fn report_changes(name: &str, before: &BTreeMap<String, String>, after: &BTreeMa
     }
 }
 
+/// What each MCP server `skill` sets up would run, a line for each.
+fn mcp_commands(skill: &Skill) -> Vec<String> {
+    skill
+        .frontmatter
+        .mcp_servers()
+        .map(|server| {
+            let command = [&[server.command.clone()][..], &server.args].concat();
+            let env: String = server
+                .env
+                .iter()
+                .map(|(key, value)| format!("{key}={value} "))
+                .collect();
+            printable(&format!("{}: {env}{}", server.name, command.join(" ")))
+        })
+        .collect()
+}
+
 /// Where `skx add` installs to, and for which agents.
 struct Destination<'a> {
     root: &'a Path,
@@ -550,24 +570,11 @@ impl Destination<'_> {
             if installed.is_some() {
                 report_changes(&name, &before, &fingerprint(&dest_dir));
             }
-            let servers: Vec<String> = skill
-                .frontmatter
-                .mcp_servers()
-                .map(|server| {
-                    let command = [&[server.command.clone()][..], &server.args].concat();
-                    let env: String = server
-                        .env
-                        .iter()
-                        .map(|(key, value)| format!("{key}={value} "))
-                        .collect();
-                    format!("  {}: {env}{}", server.name, command.join(" "))
-                })
-                .map(|line| printable(&line))
-                .collect();
+            let servers = mcp_commands(&skill);
             if !servers.is_empty() {
                 say!(
-                    "It sets up MCP servers, which run these commands on your machine:\n{}",
-                    servers.join("\n")
+                    "It sets up MCP servers, which run these commands on your machine:\n  {}",
+                    servers.join("\n  ")
                 );
             }
         }
