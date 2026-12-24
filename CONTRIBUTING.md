@@ -81,6 +81,21 @@ Implement `SkillAdapter` in `skx_adapters`, register it in
 `crates/skx_tui/src/app.rs` with a two-letter code in `matrix_code()`.
 Single letters won't do — claude, cursor and copilot all start with `C`.
 
+## Releasing
+
+1. In a pull request, set `version` in the root `Cargo.toml`, run
+   `cargo check` to update `Cargo.lock`, and rename `## [Unreleased]` in
+   `CHANGELOG.md` to `## [X.Y.Z] - YYYY-MM-DD`, with a new empty
+   `## [Unreleased]` above it. That section becomes the release notes.
+2. After merging, tag that commit: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. `.github/workflows/release.yml` runs CI on the tag, builds and tries every
+   binary, and creates a **draft** release. It stops if the tag, `Cargo.toml`
+   and the changelog disagree.
+4. Check the draft on GitHub and publish it.
+
+If the run fails, nothing has been released. Delete the tag, and the draft if
+there is one, before trying again.
+
 ## Reporting bugs
 
 Include your terminal and its `TERM`/`COLORTERM` values for anything
