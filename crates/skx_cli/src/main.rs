@@ -1,13 +1,18 @@
+use std::process::ExitCode;
+
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 mod commands;
+
+use commands::RunMode;
 
 #[derive(Parser)]
 #[command(
     name = "skx",
     version,
-    about = "The universal AI skill manager, cross-agent compiler, and TUI cockpit"
+    about = "The universal AI skill manager, cross-agent compiler, and TUI cockpit",
+    after_help = "Exit codes: 0 all good, 1 drift found or something left undone, 2 error."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -18,6 +23,30 @@ struct Cli {
     /// Set `NO_COLOR` in the environment to disable colour entirely.
     #[arg(long, global = true, value_name = "light|dark|auto")]
     theme: Option<String>,
+}
+
+/// Options shared by `sync` and `export`.
+#[derive(Args)]
+struct RunArgs {
+    /// Overwrite files that were edited by hand or not written by skx.
+    #[arg(long)]
+    force: bool,
+    /// Show what would change without writing anything.
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+impl RunArgs {
+    fn mode(&self) -> RunMode {
+        RunMode {
+            force: self.force,
+            dry_run: self.dry_run,
+            json: self.json,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -54,21 +83,32 @@ enum Command {
         /// Extra directories to scan recursively, beyond the global caches
         /// and this workspace's own .claude/skills / .agents/skills.
         paths: Vec<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// List installed skills, their scopes, and target links.
     #[command(alias = "ls")]
-    List,
+    List {
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Reconcile symlinks, compile outputs, and fix configuration drift.
     #[command(alias = "s")]
     Sync {
         /// Only sync these skills (default: all of them).
         names: Vec<String>,
-        /// Overwrite files that were edited by hand or not written by skx.
-        #[arg(long)]
-        force: bool,
+        #[command(flatten)]
+        run: RunArgs,
     },
-    /// Check for conflicting triggers, broken symlinks, or missing MCP servers.
-    Audit,
+    /// Report drift: artifacts not synced, edited, stale, missing or left
+    /// over. Exits with 1 if there is any.
+    Audit {
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Compile canonical skills into standalone static files.
     #[command(alias = "ex")]
     Export {
@@ -77,9 +117,8 @@ enum Command {
         /// Directory to write the exported files into.
         #[arg(short = 'o', long, default_value = "skx-export")]
         out: String,
-        /// Overwrite files that were edited by hand or not exported by skx.
-        #[arg(long)]
-        force: bool,
+        #[command(flatten)]
+        run: RunArgs,
     },
     /// Open the full-screen interactive TUI dashboard.
     Tui,
@@ -89,9 +128,24 @@ fn home_dir() -> Result<std::path::PathBuf> {
     skx_core::home_dir().context("could not determine the current user's home directory")
 }
 
-fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
-    let cli = Cli::parse();
+fn main() -> ExitCode {
+    // Logs go to stderr: stdout may be JSON.
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+    match run(Cli::parse()) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            // The same code clap uses for arguments it can't parse.
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cli: Cli) -> commands::Outcome {
     let root = std::env::current_dir().context("could not determine the current directory")?;
 
     match cli.command {
@@ -106,21 +160,23 @@ fn main() -> Result<()> {
             global,
             force,
         }) => commands::remove(&root, &home_dir()?, &name, global, force),
-        Some(Command::Discover { paths }) => {
+        Some(Command::Discover { paths, json }) => {
             let extra_roots: Vec<std::path::PathBuf> =
                 paths.into_iter().map(std::path::PathBuf::from).collect();
-            commands::discover(&root, &home_dir()?, &extra_roots)
+            commands::discover(&root, &home_dir()?, &extra_roots, json)
         }
-        Some(Command::List) => commands::list(&root),
-        Some(Command::Sync { names, force }) => commands::sync(&root, &home_dir()?, &names, force),
-        Some(Command::Audit) => commands::audit(&root, &home_dir()?),
-        Some(Command::Export { names, out, force }) => commands::export(
+        Some(Command::List { json }) => commands::list(&root, json),
+        Some(Command::Sync { names, run }) => {
+            commands::sync(&root, &home_dir()?, &names, run.mode())
+        }
+        Some(Command::Audit { json }) => commands::audit(&root, &home_dir()?, json),
+        Some(Command::Export { names, out, run }) => commands::export(
             &root,
             &home_dir()?,
             std::path::Path::new(&out),
             &names,
-            force,
+            run.mode(),
         ),
-        Some(Command::Tui) | None => skx_tui::run(cli.theme.as_deref()),
+        Some(Command::Tui) | None => skx_tui::run(cli.theme.as_deref()).map(|()| true),
     }
 }

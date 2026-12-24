@@ -1149,6 +1149,7 @@ fn run_sync(mut plan: SyncPlan, tx: &mpsc::Sender<SyncProgress>) {
         // Overwriting someone's edits needs more deliberation than one
         // keypress; the CLI's `--force` is the way to ask for it.
         force: false,
+        dry_run: false,
     };
     // A closed channel means the UI is gone (quit mid-sync); stop rather
     // than finishing work nobody will ever see.
@@ -1179,7 +1180,7 @@ fn run_sync(mut plan: SyncPlan, tx: &mpsc::Sender<SyncProgress>) {
 fn sync_summary(skills: usize, unreachable: usize, report: &SyncReport) -> (String, Level) {
     let mut text = format!(
         "synced {skills} skill(s) — {} artifact(s) written",
-        report.written
+        report.written.len()
     );
     if !report.removed.is_empty() {
         text += &format!(", {} removed", report.removed.len());
