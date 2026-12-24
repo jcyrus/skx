@@ -30,7 +30,7 @@ pub use discover::{
 };
 pub use error::{Result, SkillError};
 pub use fsutil::write_file;
-pub use git::{GitOrigin, RemoteSource, printable};
+pub use git::{GitOrigin, RemoteSource, diff_dirs, printable};
 pub use install::{Contents, Installed, install_skill};
 pub use manifest::{Manifest, ManifestEntry, manifest_path};
 pub use model::{Frontmatter, McpDependency, McpEntry, Scope, Skill, SkillName, unknown_targets};

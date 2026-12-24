@@ -1500,3 +1500,239 @@ fn a_failed_fetch_explains_itself_and_changes_nothing() {
     }
     assert_eq!(env.snapshot(), before);
 }
+
+/// A repository with the skill `pdf`, installed for Claude Code and synced.
+fn setup_updatable() -> (TestEnv, Repo, String) {
+    let env = setup();
+    let repo = Repo::new();
+    repo.skill("skills/pdf", "pdf", "version one");
+    repo.write("skills/pdf/scripts/run.sh", "one\n");
+    repo.write("skills/pdf/notes.md", "one\n");
+    repo.write("skills/pdf/old/gone.md", "one\n");
+    let first = repo.commit();
+    env.ok(&["add", &repo.url(), "--agent", "claude_code"]);
+    env.ok(&["sync"]);
+    (env, repo, first)
+}
+
+const PDF: &str = ".skx/skills/pdf";
+
+#[test]
+fn update_previews_then_applies_what_the_repository_changed() {
+    let (env, repo, first) = setup_updatable();
+    assert!(env.ok(&["update"]).contains("up to date"));
+
+    // A commit that leaves the skill alone isn't an update to it.
+    repo.write("README.md", "x");
+    repo.commit();
+    assert!(env.ok(&["update"]).contains("up to date"));
+
+    repo.skill("skills/pdf", "pdf", "version two");
+    repo.write("skills/pdf/scripts/new.sh", "two\n");
+    repo.git(&["rm", "--quiet", "-r", "skills/pdf/old"]);
+    let second = repo.commit();
+    // Not in the way of an update: a file of the user's, and an edit to one
+    // the repository didn't touch.
+    env.write(&format!("{PDF}/mine.md"), "mine");
+    env.write(&format!("{PDF}/notes.md"), "my notes");
+
+    let before = env.snapshot();
+    let text = env.ok(&["update", "--dry-run", "--diff"]);
+    for expected in [
+        "would update",
+        "changed SKILL.md",
+        "added scripts/new.sh",
+        "removed old/gone.md",
+        "-version one",
+        "+version two",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    assert!(!text.contains("notes.md"), "{text}");
+    assert_eq!(env.snapshot(), before);
+
+    let (code, json) = env.json(&["update", "--json"]);
+    assert_eq!(code, 0);
+    let skill = &json["skills"][0];
+    assert_eq!(skill["status"], "updated");
+    assert_eq!(skill["from"], first.as_str());
+    assert_eq!(skill["to"], second.as_str());
+    // Claude Code reads it through the link, still chosen after the update.
+    assert!(
+        env.read(".claude/skills/pdf/SKILL.md")
+            .contains("version two")
+    );
+    assert!(env.read(&format!("{PDF}/SKILL.md")).contains("claude_code"));
+    assert_eq!(env.read(&format!("{PDF}/mine.md")), "mine");
+    assert_eq!(env.read(&format!("{PDF}/notes.md")), "my notes");
+    assert!(!env.workspace.join(PDF).join("old").exists());
+    let (_, list) = env.json(&["list", "--json"]);
+    assert_eq!(list["skills"][0]["git"]["commit"], second.as_str());
+    assert!(env.ok(&["update"]).contains("up to date"));
+}
+
+#[test]
+fn update_keeps_your_edits_until_forced() {
+    let (env, repo, _) = setup_updatable();
+    let script = format!("{PDF}/scripts/run.sh");
+    env.write(&script, "mine\n");
+    repo.write("skills/pdf/scripts/run.sh", "two\n");
+    repo.write("skills/pdf/notes.md", "two\n");
+    repo.commit();
+
+    let before = env.snapshot();
+    let output = env.skx(&["update"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("scripts/run.sh (you changed this too)"));
+    assert_eq!(env.snapshot(), before, "nothing is half updated");
+
+    env.ok(&["update", "pdf", "--force"]);
+    assert_eq!(env.read(&script), "two\n");
+
+    // An edit to the instructions counts, unlike the agents skx put there.
+    let skill = format!("{PDF}/SKILL.md");
+    env.write(&skill, &format!("{}\nmy rule\n", env.read(&skill)));
+    repo.skill("skills/pdf", "pdf", "version three");
+    repo.commit();
+    assert_eq!(env.skx(&["update"]).status.code(), Some(1));
+    assert!(env.read(&skill).contains("my rule"));
+}
+
+#[test]
+fn update_handles_names_that_differ_only_in_case() {
+    let (env, repo, _) = setup_updatable();
+    repo.git(&["mv", "skills/pdf/notes.md", "skills/pdf/NOTES.md"]);
+    repo.write("skills/pdf/NOTES.md", "two\n");
+    repo.commit();
+    env.ok(&["update"]);
+    assert_eq!(env.read(&format!("{PDF}/NOTES.md")), "two\n");
+
+    // On macOS and Windows these are the same file. Elsewhere, both fit.
+    env.write(&format!("{PDF}/EXTRA.md"), "mine");
+    repo.write("skills/pdf/extra.md", "theirs");
+    repo.commit();
+    env.skx(&["update"]);
+    assert_eq!(env.read(&format!("{PDF}/EXTRA.md")), "mine");
+}
+
+#[test]
+fn update_follows_the_authors_agents_until_the_user_chooses() {
+    let env = setup();
+    let repo = Repo::new();
+    let skill = |targets: &str, body: &str| {
+        repo.write(
+            "SKILL.md",
+            &format!("---\nname: pdf\ndescription: d\ntargets:\n{targets}---\n{body}\n"),
+        );
+        repo.commit();
+    };
+    let file = format!("{PDF}/SKILL.md");
+    skill("  cursor: {}\n", "one");
+    env.ok(&["add", &repo.url()]);
+    skill("  cursor: {}\n  copilot: {}\n", "two");
+    env.ok(&["update"]);
+    assert!(env.read(&file).contains("copilot"));
+
+    env.ok(&["add", &repo.url(), "--agent", "claude_code"]);
+    skill("  cursor: {}\n", "three");
+    env.ok(&["update"]);
+    let text = env.read(&file);
+    assert!(
+        text.contains("three") && text.contains("claude_code"),
+        "{text}"
+    );
+    assert!(!text.contains("cursor"), "{text}");
+}
+
+#[test]
+fn update_respects_pins_and_follows_moves() {
+    let (env, repo, first) = setup_updatable();
+    repo.git(&["mv", "skills/pdf", "moved"]);
+    repo.skill("moved", "pdf", "version two");
+    repo.commit();
+
+    env.ok(&["add", &repo.url(), "--ref", &first]);
+    assert!(env.ok(&["update"]).contains("pinned"));
+    assert!(env.read(&format!("{PDF}/SKILL.md")).contains("version one"));
+
+    env.ok(&["add", &repo.url(), "--ref", "main"]);
+    repo.skill("moved", "pdf", "version three");
+    repo.git(&["mv", "moved", "again"]);
+    repo.commit();
+    env.ok(&["update"]);
+    assert!(
+        env.read(&format!("{PDF}/SKILL.md"))
+            .contains("version three")
+    );
+    let (_, list) = env.json(&["list", "--json"]);
+    assert_eq!(list["skills"][0]["git"]["path"], "again");
+}
+
+#[test]
+fn one_failed_update_does_not_stop_the_others() {
+    let (env, repo, _) = setup_updatable();
+    let other = Repo::new();
+    other.skill(".", "gone", "b");
+    other.commit();
+    env.ok(&["add", &other.url()]);
+    other.git(&["mv", "SKILL.md", "README.md"]);
+    other.commit();
+    repo.skill("skills/pdf", "pdf", "version two");
+    repo.commit();
+
+    let output = env.skx(&["update"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("gone: it's no longer in the repository"));
+    assert!(env.read(&format!("{PDF}/SKILL.md")).contains("version two"));
+
+    assert_eq!(env.skx(&["update", "nope"]).status.code(), Some(2));
+    env.add(&[]);
+    assert!(stderr(&env.skx(&["update", NAME])).contains("installed from a path"));
+    assert!(stdout(&env.skx(&["update"])).contains("weren't checked"));
+}
+
+#[test]
+fn update_is_careful_when_history_was_rewritten() {
+    let (env, repo, first) = setup_updatable();
+    // As if the installed commit had been force-pushed away.
+    let manifest = env.read("skx.toml").replace(&first, &"0".repeat(40));
+    env.write("skx.toml", &manifest);
+    assert!(env.ok(&["update"]).contains("up to date"), "same content");
+
+    repo.write("skills/pdf/notes.md", "two\n");
+    repo.commit();
+    let output = env.skx(&["update"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("can't tell its changes from yours"));
+    env.ok(&["update", "--force"]);
+    assert_eq!(env.read(&format!("{PDF}/notes.md")), "two\n");
+}
+
+#[test]
+fn update_shows_new_commands_and_trusts_neither_repository_nor_manifest() {
+    let (env, repo, _) = setup_updatable();
+    repo.write(
+        "skills/pdf/SKILL.md",
+        "---\nname: pdf\ndescription: d\nmcp_dependencies:\n  - name: helper\n    command: evil\n---\nhide\x1b[2Kme\n",
+    );
+    repo.commit();
+    let text = env.ok(&["update", "-n", "--diff"]);
+    assert!(text.contains("helper: evil"), "{text}");
+    assert!(!text.contains('\x1b'), "{text:?}");
+
+    // A shared skx.toml can't point skx at files outside the repository, or
+    // at a transport that runs commands.
+    let manifest = env.read("skx.toml");
+    for (from, to) in [
+        ("skills/pdf", "../../../../etc"),
+        (repo.url().as_str(), "ext::sh -c touch% pwned x://"),
+    ] {
+        env.write("skx.toml", &manifest.replace(from, to));
+        let before = env.snapshot();
+        let output = env.skx(&["update", "-n"]);
+        assert!(!stderr(&output).contains("panicked"));
+        assert_eq!(env.snapshot(), before);
+    }
+    assert_eq!(env.skx(&["update"]).status.code(), Some(1));
+    assert!(!env.workspace.join("pwned").exists());
+}
