@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Prebuilt binaries** for macOS, Linux and Windows with every release.
 - **Scripting support.** `--json` on `list`, `discover`, `audit`, `sync` and
   `export`, and `--dry-run` on `sync` and `export`.
 - **Agent Skills spec compliance.** `license`, `compatibility`,

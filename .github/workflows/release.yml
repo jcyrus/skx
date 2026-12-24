@@ -1,0 +1,178 @@
+name: Release
+
+# Pushing a tag like `v0.1.0` builds every binary and puts them in a *draft*
+# release. Nothing is public until someone publishes that draft.
+#
+# Pull requests that touch the pipeline build the same archives without
+# releasing anything, so a broken release shows up before there's a tag.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/**
+      - Cargo.toml
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # onig_sys links the machine's own libonig if it finds one, and Homebrew
+  # installs one alongside jq. The binary would then need it too.
+  RUSTONIG_SYSTEM_LIBONIG: "0"
+  # Used only for these two targets.
+  CC_x86_64_unknown_linux_musl: musl-gcc
+  CC_aarch64_unknown_linux_musl: musl-gcc
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the version from Cargo.toml
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "skx_cli").version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check the tag and changelog agree with it
+        if: github.ref_type == 'tag'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $VERSION."
+            exit 1
+          fi
+          scripts/release-notes.sh "$VERSION"
+
+  # A tag can point at any commit, including one CI never saw.
+  check:
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: ${{ matrix.target }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each target is built on its own kind of machine, so that the
+        # result can be run there before it's released.
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          # musl rather than glibc: one static binary runs on any distro.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+
+      - name: Install the musl C compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+
+      - name: Build
+        env:
+          # Otherwise Windows needs the Visual C++ runtime installed.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --package skx_cli --target "$TARGET"
+
+      - name: Check it needs nothing installed
+        if: runner.os != 'Windows'
+        run: |
+          binary=target/$TARGET/release/skx
+          if [ "$RUNNER_OS" = macOS ]; then
+            otool -L "$binary"
+            if otool -L "$binary" | tail -n +2 | grep -vE '^\s+(/usr/lib|/System)/'; then
+              echo "::error::Linked to a library that macOS doesn't come with."
+              exit 1
+            fi
+          else
+            file "$binary"
+            if readelf --dynamic "$binary" | grep NEEDED; then
+              echo "::error::Not statically linked."
+              exit 1
+            fi
+          fi
+
+      - name: Package
+        run: |
+          name=skx-v$VERSION-$TARGET
+          mkdir -p "dist/$name"
+          cp README.md LICENSE CHANGELOG.md "dist/$name/"
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "../target/$TARGET/release/skx.exe" "$name/"
+            7z a "$name.zip" "$name"
+          else
+            cp "../target/$TARGET/release/skx" "$name/"
+            tar -czf "$name.tar.gz" "$name"
+          fi
+          rm -r "$name"
+
+      - name: Try the packaged binary
+        run: |
+          mkdir unpacked
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x dist/*.zip -ounpacked
+            suffix=.exe
+          else
+            tar -xzf dist/*.tar.gz -C unpacked
+          fi
+          scripts/smoke-test.sh "unpacked/skx-v$VERSION-$TARGET/skx${suffix:-}" "$VERSION"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: skx-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: [version, check, build]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the draft
+        run: |
+          scripts/release-notes.sh "$VERSION" > notes.md
+          (cd dist && sha256sum -- skx-* > SHA256SUMS && cat SHA256SUMS)
+          flags=(--draft --verify-tag --title "skx v$VERSION" --notes-file notes.md)
+          # A version like 0.2.0-rc.1 shouldn't become the "latest" release.
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" dist/*

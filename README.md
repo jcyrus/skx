@@ -45,11 +45,18 @@ A working Rust implementation — four crates, 90+ tests, zero clippy warnings. 
 
 ### Installation
 
-Not yet published to crates.io — build from source for now (see "Development" at the end of this file):
+**Prebuilt binaries** for macOS, Linux and Windows are attached to each [release](https://github.com/jcyrus/skx/releases). Unpack the archive for your machine and put `skx` somewhere on your `PATH`. `SHA256SUMS` lists each archive's checksum.
+
+The binaries aren't signed yet, so macOS blocks one downloaded with a browser. To allow it:
 
 ```bash
-cargo build --release
-./target/release/skx --help
+xattr -d com.apple.quarantine ./skx
+```
+
+**From source**, with Rust 1.88 or later (skx isn't on crates.io yet):
+
+```bash
+cargo install --locked --git https://github.com/jcyrus/skx skx_cli
 ```
 
 ### 1. Initialize `skx` in a project

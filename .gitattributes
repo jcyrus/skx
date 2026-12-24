@@ -1,0 +1,2 @@
+# Windows checkouts would otherwise give these CRLF endings, which sh rejects.
+*.sh text eol=lf
