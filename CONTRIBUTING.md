@@ -91,7 +91,10 @@ Single letters won't do — claude, cursor and copilot all start with `C`.
 3. `.github/workflows/release.yml` runs CI on the tag, builds and tries every
    binary, and creates a **draft** release. It stops if the tag, `Cargo.toml`
    and the changelog disagree.
-4. Check the draft on GitHub and publish it.
+4. Check the draft on GitHub and publish it. That also updates the
+   [Homebrew formula](https://github.com/jcyrus/homebrew-tap), unless it's a
+   pre-release. This needs a `TAP_UPDATE_TOKEN` secret: a fine-grained token
+   with read and write access to the contents of `jcyrus/homebrew-tap`.
 
 If the run fails, nothing has been released. Delete the tag, and the draft if
 there is one, before trying again.

@@ -45,6 +45,12 @@ A working Rust implementation — four crates, 90+ tests, zero clippy warnings. 
 
 ### Installation
 
+**Homebrew** (macOS and Linux):
+
+```bash
+brew install jcyrus/tap/skx
+```
+
 **Prebuilt binaries** for macOS, Linux and Windows are attached to each [release](https://github.com/jcyrus/skx/releases). Unpack the archive for your machine and put `skx` somewhere on your `PATH`. `SHA256SUMS` lists each archive's checksum.
 
 The binaries aren't signed yet, so macOS blocks one downloaded with a browser. To allow it:
