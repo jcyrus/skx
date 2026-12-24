@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Installing from Git.** `skx add` takes a repository URL, or a link to a
+  folder on GitHub or GitLab, and records the exact commit in `skx.toml`.
+  `--ref` picks a branch, tag or commit.
+- `skx add --skill` and `--all` choose from a source holding several skills.
+
 ## [0.1.0] - 2026-12-24
 
 The first release. skx installs AI agent skills (`SKILL.md` files) once and

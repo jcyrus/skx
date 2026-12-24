@@ -543,6 +543,7 @@ impl App {
                 source: candidate.path.display().to_string(),
                 scope: candidate.scope_hint,
                 version: skill.frontmatter.effective_version().to_string(),
+                git: None,
             });
             imported += 1;
         }
@@ -1389,6 +1390,7 @@ mod tests {
             source: "/some/src".to_string(),
             scope: Scope::Local,
             version: "1.0.0".to_string(),
+            git: None,
         });
         manifest.save(&skx_core::manifest_path(&root)).unwrap();
 
@@ -1904,6 +1906,7 @@ mod tests {
             source: "/nowhere".to_string(),
             scope: Scope::Local,
             version: "1.0.0".to_string(),
+            git: None,
         });
         manifest.save(&skx_core::manifest_path(&root)).unwrap();
 
@@ -2209,6 +2212,7 @@ mod filter_tests {
                 source: "x".to_string(),
                 scope: skx_core::Scope::Local,
                 version: "1.0.0".to_string(),
+                git: None,
             });
         }
         manifest.save(&skx_core::manifest_path(&root)).unwrap();

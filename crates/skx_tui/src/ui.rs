@@ -1354,6 +1354,7 @@ mod tests {
                 source: "x".to_string(),
                 scope: Scope::Local,
                 version: "0.1.0".to_string(),
+                git: None,
             });
         }
         manifest.save(&skx_core::manifest_path(&root)).unwrap();

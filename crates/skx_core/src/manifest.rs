@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SkillError};
 use crate::fsutil::write_file;
+use crate::git::GitOrigin;
 use crate::model::Scope;
 
 /// Where the project-level manifest lives, given a workspace root. Shared
@@ -21,13 +22,16 @@ pub fn manifest_path(root: &Path) -> std::path::PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestEntry {
     pub name: String,
-    /// What the user passed to `skx add` — a local path today; a git URL
-    /// once that's supported. Informational only: the cached copy's
+    /// The local path passed to `skx add`, or the repository's URL.
+    /// Informational only: the cached copy's
     /// location is always derived from `(scope, name)` via
     /// `skx_core::cache`, never from this field.
     pub source: String,
     pub scope: Scope,
     pub version: String,
+    /// Set for a skill installed from a Git repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitOrigin>,
 }
 
 /// Persisted at `<workspace root>/skx.toml`.
@@ -136,6 +140,7 @@ mod tests {
             source: "/some/local/path".to_string(),
             scope: Scope::Local,
             version: "1.0.0".to_string(),
+            git: None,
         }
     }
 
