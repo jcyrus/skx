@@ -548,6 +548,7 @@ impl Destination<'_> {
         let version = skill.frontmatter.effective_version().to_string();
         let path = manifest_path(self.root);
         let mut manifest = Manifest::load(&path)?;
+        let previous = manifest.get(&name).cloned();
         manifest.upsert(ManifestEntry {
             name: name.clone(),
             source: source.clone(),
@@ -556,6 +557,7 @@ impl Destination<'_> {
             git: git.clone(),
         });
         manifest.save(&path)?;
+        let kept = update::clear_leftovers(&dest_dir, &copied.leftovers, previous.as_ref())?;
 
         let at = git
             .as_ref()
@@ -577,6 +579,14 @@ impl Destination<'_> {
                     servers.join("\n  ")
                 );
             }
+        }
+        if !kept.is_empty() {
+            say!(
+                "Kept {} in the installed copy, though the source doesn't have it. Delete \
+                 what you don't need from {}",
+                printable(&kept.join(", ")),
+                dest_dir.display()
+            );
         }
         for unknown in unknown_targets(&skill.frontmatter, KNOWN_TARGET_IDS) {
             eprintln!(

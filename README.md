@@ -114,6 +114,7 @@ skx update pdf                # or just one
 - Look before you update: agents that link to a skill, like Claude Code, read the new version at once. Cursor and Copilot get it at the next `skx sync`.
 - If you and the repository both changed a file, skx leaves that skill alone and exits with 1. `--force` takes the repository's version. Other edits, files you added, and your choice of agents are kept.
 - A skill follows the branch or tag it came from. One installed with `--ref <commit hash>` stays there.
+- Running `skx add` again also gets the newest version, but replaces files you edited. Use `skx update` to keep them.
 
 ### 3. Compile it into your agent configs
 

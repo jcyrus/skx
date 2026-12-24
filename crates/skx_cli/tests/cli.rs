@@ -1736,3 +1736,48 @@ fn update_shows_new_commands_and_trusts_neither_repository_nor_manifest() {
     assert_eq!(env.skx(&["update"]).status.code(), Some(1));
     assert!(!env.workspace.join("pwned").exists());
 }
+
+#[test]
+fn adding_again_clears_what_the_repository_deleted_and_nothing_else() {
+    let (env, repo, _) = setup_updatable();
+    repo.write("skills/pdf/docs/a.md", "one\n");
+    repo.write("skills/pdf/docs/b.md", "one\n");
+    repo.commit();
+    let url = repo.url();
+    let text = env.ok(&["add", &url]);
+    assert!(!text.contains("Kept old"), "{text}");
+
+    env.write(&format!("{PDF}/docs/b.md"), "my edit");
+    env.write(&format!("{PDF}/mine.md"), "mine");
+    repo.git(&["rm", "--quiet", "-r", "skills/pdf/old", "skills/pdf/docs"]);
+    repo.commit();
+    let text = env.ok(&["add", &url]);
+    let pdf = env.workspace.join(PDF);
+    assert!(!pdf.join("old").exists());
+    assert!(!pdf.join("docs/a.md").exists());
+    assert_eq!(env.read(&format!("{PDF}/docs/b.md")), "my edit");
+    assert_eq!(env.read(&format!("{PDF}/mine.md")), "mine");
+    assert!(text.contains("removed old/gone.md"), "{text}");
+    assert!(text.contains("Kept docs/b.md"), "{text}");
+    assert!(!text.contains("mine.md"), "{text}");
+}
+
+#[test]
+fn adding_again_from_a_path_names_leftovers_without_deleting_them() {
+    let env = setup();
+    env.write(
+        "src/pdf/SKILL.md",
+        "---\nname: pdf\ndescription: d\n---\nb\n",
+    );
+    env.write("src/pdf/extra/a.md", "one");
+    env.ok(&["add", "src/pdf"]);
+    std::fs::remove_dir_all(env.workspace.join("src/pdf/extra")).unwrap();
+    // Python leaves these behind; they're nobody's to worry about.
+    env.write(&format!("{PDF}/__pycache__/x.pyc"), "x");
+
+    let text = env.ok(&["add", "src/pdf"]);
+    assert!(text.contains("Kept extra in"), "{text}");
+    assert_eq!(env.read(&format!("{PDF}/extra/a.md")), "one");
+    std::fs::remove_dir_all(env.workspace.join(PDF).join("extra")).unwrap();
+    assert!(!env.ok(&["add", "src/pdf"]).contains("Kept"));
+}

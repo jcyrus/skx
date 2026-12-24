@@ -19,6 +19,17 @@ pub enum Contents {
     SpecDirectories,
 }
 
+impl Contents {
+    /// Whether an entry called `name` beside `SKILL.md` can be content.
+    fn covers(self, name: &str) -> bool {
+        match self {
+            // Hidden entries are tool config, or secrets like `.env`.
+            Self::WholeDirectory => name != "SKILL.md" && !name.starts_with('.'),
+            Self::SpecDirectories => SPEC_DIRECTORIES.contains(&name),
+        }
+    }
+}
+
 const SPEC_DIRECTORIES: &[&str] = &["scripts", "references", "assets"];
 
 /// Never part of a skill at any depth: VCS data, OS litter, and dependency
@@ -42,6 +53,10 @@ pub struct Installed {
     /// Symlinks not followed, relative to the skill: they lead outside it,
     /// loop, or are broken. Worth reporting, since the body may use them.
     pub skipped_links: Vec<PathBuf>,
+    /// Names in the installed copy that the source doesn't have, sorted.
+    /// Either an earlier version brought them or the user did; this can't
+    /// tell which, so they are left for the caller to deal with.
+    pub leftovers: Vec<String>,
 }
 
 /// Installs the skill at `skill_md` into `dest`.
@@ -80,15 +95,9 @@ pub fn install_skill(
     for entry in io(&source, std::fs::read_dir(&source))? {
         let name = io(&source, entry)?.file_name();
         let text = name.to_string_lossy().into_owned();
-        let wanted = match contents {
-            // Hidden entries beside `SKILL.md` are tool config, or secrets
-            // like `.env`, not skill content.
-            Contents::WholeDirectory => text != "SKILL.md" && !text.starts_with('.'),
-            Contents::SpecDirectories => {
-                SPEC_DIRECTORIES.contains(&text.as_str()) && source.join(&name).is_dir()
-            }
-        };
-        if wanted {
+        if contents.covers(&text)
+            && (contents == Contents::WholeDirectory || source.join(&name).is_dir())
+        {
             names.push((text, name));
         }
     }
@@ -118,6 +127,17 @@ pub fn install_skill(
     }
     let to = dest.join("SKILL.md");
     io(&to, std::fs::rename(&staged_md, &to))?;
+
+    for entry in io(dest, std::fs::read_dir(dest))? {
+        let name = io(dest, entry)?.file_name().to_string_lossy().into_owned();
+        if contents.covers(&name)
+            && !JUNK.contains(&name.as_str())
+            && !installed.bundled.contains(&name)
+        {
+            installed.leftovers.push(name);
+        }
+    }
+    installed.leftovers.sort();
     Ok(installed)
 }
 
