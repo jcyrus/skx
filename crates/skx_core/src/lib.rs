@@ -13,6 +13,7 @@ pub mod config;
 pub mod discover;
 pub mod error;
 mod fsutil;
+pub mod git;
 pub mod install;
 pub mod manifest;
 pub mod model;
@@ -29,6 +30,7 @@ pub use discover::{
 };
 pub use error::{Result, SkillError};
 pub use fsutil::write_file;
+pub use git::{GitOrigin, RemoteSource, printable};
 pub use install::{Contents, Installed, install_skill};
 pub use manifest::{Manifest, ManifestEntry, manifest_path};
 pub use model::{Frontmatter, McpDependency, McpEntry, Scope, Skill, SkillName, unknown_targets};

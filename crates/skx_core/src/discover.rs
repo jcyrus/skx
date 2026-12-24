@@ -403,6 +403,7 @@ mod tests {
             source: "/wherever".to_string(),
             scope: Scope::Local,
             version: "1.0.0".to_string(),
+            git: None,
         });
 
         let found = scan_for_unmanaged_skills(&manifest, &fx.root, &fx.home, &[]).found;

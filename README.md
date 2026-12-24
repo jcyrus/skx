@@ -67,10 +67,14 @@ cargo install --locked --git https://github.com/jcyrus/skx skx_cli
 skx init
 ```
 
-### 2. Install a skill from a local path
+### 2. Install a skill
 
 ```bash
-# Install into this workspace (.skx/skills/)
+# From a Git repository: a whole repo, or a link to a folder in one
+skx add https://github.com/anthropics/skills --skill pdf
+skx add https://github.com/anthropics/skills/tree/main/skills/pdf
+
+# From a local path, into this workspace (.skx/skills/)
 skx add ../my-skills/rust-expert
 
 # Install into the global cache (~/.config/skx/skills/) instead
@@ -83,7 +87,15 @@ A skill's own `targets:` block in its frontmatter decides which agents it compil
 skx add ../my-skills/rust-expert --agent claude_code,cursor
 ```
 
-Your choice is kept when you `add` the skill again to update it. (Installing from a Git URL or registry isn't implemented yet; `skx add` only accepts a local path or a directory containing a `SKILL.md`.)
+Your choice is kept when you `add` the skill again to update it.
+
+#### Installing from Git
+
+- `skx.toml` records the exact commit installed. Nothing updates by itself: run the same `skx add` again to update, and skx lists the files that changed. `--ref` picks a branch, tag or full commit hash.
+- If a repository has several skills, `skx add` lists them and stops. Choose with `--skill one,two`, or `--all`.
+- It uses your own `git`, so private repositories work if `git` can already reach them.
+- **Read a skill before you sync it.** Agents follow what it says, and it can set up MCP servers, whose commands `skx add` shows you. Updating a skill that's already synced takes effect at once in agents that link to it.
+- A repository can't replace a skill you installed from somewhere else, and links leading out of it aren't followed.
 
 ### 3. Compile it into your agent configs
 
@@ -251,7 +263,7 @@ aside, or run `skx sync <name> --force` to replace it.
 
 | Command             | Alias    | Description                                                                    |
 | ------------------- | -------- | ------------------------------------------------------------------------------ |
-| `skx add <path>`     | `skx a`  | Install a skill from a local path or directory containing a `SKILL.md`. `--agent claude_code,cursor` compiles it for exactly those agents, whatever it declares. `-g`/`--global` installs into the shared cache instead of this workspace. |
+| `skx add <source>`   | `skx a`  | Install skills from a Git repository or a local path. `--skill` or `--all` chooses among several, and `--ref` picks a branch, tag or commit. `--agent claude_code,cursor` compiles it for exactly those agents, whatever it declares. `-g`/`--global` installs into the shared cache instead of this workspace. |
 | `skx remove <name>` | `skx rm` | Unlink every artifact the skill produced, strip it from shared files, and remove it from the cache and manifest. A global skill is only deregistered from this workspace; add `-g`/`--global` to delete it everywhere. Hand-edited files are kept unless you pass `--force`. |
 | `skx discover [path…]` | —     | Report skills on disk that skx doesn't manage yet, including linked ones and `~/.agents/skills`, plus any it can't parse. Import them with `d` in `skx tui`. |
 | `skx list`          | `skx ls` | List installed skills, their scopes (global/local), and where they came from.  |
@@ -277,7 +289,7 @@ skx audit --json | jq -r '.issues[] | "\(.status)\t\(.path)"'
 
 `audit` compares against what skx recorded on *this* machine, in `.skx/state.toml`. On a fresh checkout nothing is recorded yet, so everything reads as not synced until `skx sync` has run.
 
-Installing from a Git repo or registry URL is on the roadmap, not implemented yet — `skx add` rejects anything that looks like a URL with a clear error rather than failing silently.
+Searching for and installing skills from an online registry is on the roadmap, not implemented yet.
 
 ---
 

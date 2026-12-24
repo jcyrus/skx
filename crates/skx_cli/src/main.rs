@@ -53,9 +53,11 @@ impl RunArgs {
 enum Command {
     /// Detect active agents in the current directory and create skx.toml.
     Init,
-    /// Install a skill from a local path (Git/registry URLs: not yet supported).
+    /// Install skills from a local path or a Git repository.
     #[command(alias = "a")]
     Add {
+        /// A directory, a SKILL.md, a repository URL, or a link to a folder
+        /// on GitHub or GitLab.
         source: String,
         #[arg(short = 'g', long)]
         global: bool,
@@ -64,6 +66,16 @@ enum Command {
         /// with commas.
         #[arg(long = "agent", value_delimiter = ',')]
         agents: Vec<String>,
+        /// Branch, tag or full commit hash to install from a repository.
+        #[arg(long = "ref", value_name = "REF")]
+        reference: Option<String>,
+        /// Which skill to install, where there are several. Repeat or
+        /// separate with commas.
+        #[arg(long = "skill", value_name = "NAME", value_delimiter = ',')]
+        skills: Vec<String>,
+        /// Install every skill found.
+        #[arg(long, conflicts_with = "skills")]
+        all: bool,
     },
     /// Cleanly remove a skill and unlink across all target agent configs.
     #[command(alias = "rm")]
@@ -154,7 +166,21 @@ fn run(cli: Cli) -> commands::Outcome {
             source,
             global,
             agents,
-        }) => commands::add(&root, &home_dir()?, &source, global, &agents),
+            reference,
+            skills,
+            all,
+        }) => commands::add(
+            &root,
+            &home_dir()?,
+            &commands::AddRequest {
+                source,
+                global,
+                agents,
+                reference,
+                skills,
+                all,
+            },
+        ),
         Some(Command::Remove {
             name,
             global,

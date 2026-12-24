@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use skx_adapters::engine::{
     ConflictKind, Problem, SyncOptions, SyncReport, global_records, reaches_no_agent,
@@ -13,9 +13,10 @@ use skx_adapters::engine::{
 };
 use skx_adapters::{AdapterError, KNOWN_TARGET_IDS};
 use skx_core::{
-    Change, CompileCtx, Contents, DriftStatus, LinkStrategy, Manifest, ManifestEntry, Scope, Skill,
-    SkillName, StateFile, artifact_kind_and_sub_key, default_pick, group_by_name, manifest_path,
-    scan_for_unmanaged_skills, state_path, unknown_targets,
+    Change, CompileCtx, Contents, DriftStatus, GitOrigin, LinkStrategy, Manifest, ManifestEntry,
+    RemoteSource, Scope, Skill, SkillName, StateFile, artifact_kind_and_sub_key, default_pick,
+    group_by_name, manifest_path, printable, scan_for_unmanaged_skills, state_path,
+    unknown_targets,
 };
 
 /// `println!`, except that a reader who has seen enough (`skx list | head`)
@@ -159,111 +160,444 @@ fn choose_targets(
         .collect()
 }
 
-pub fn add(root: &Path, home: &Path, source: &str, global: bool, agents: &[String]) -> Outcome {
-    if source.contains("://") {
-        bail!(
-            "URL sources aren't supported yet — pass a local path to a SKILL.md \
-             file or a directory containing one."
-        );
-    }
-    let agents = parse_agents(agents)?;
+/// What `skx add` was asked to install.
+pub struct AddRequest {
+    pub source: String,
+    pub global: bool,
+    pub agents: Vec<String>,
+    /// A branch, tag or commit, for a repository.
+    pub reference: Option<String>,
+    /// Which skills to install from a source holding several.
+    pub skills: Vec<String>,
+    pub all: bool,
+}
 
-    let source_path = Path::new(source);
-    let skill_md_path = if source_path.is_dir() {
-        source_path.join("SKILL.md")
+pub fn add(root: &Path, home: &Path, request: &AddRequest) -> Outcome {
+    let agents = parse_agents(&request.agents)?;
+    let scope = if request.global {
+        Scope::Global
     } else {
-        source_path.to_path_buf()
+        Scope::Local
     };
-    if !skill_md_path.is_file() {
-        bail!("no SKILL.md found at {}", skill_md_path.display());
-    }
-
-    let mut skill = skx_core::load_skill(&skill_md_path)?;
-    let name = skill.frontmatter.name.to_string();
-    let scope = if global { Scope::Global } else { Scope::Local };
-    let dest_dir = skx_core::skill_dir(scope, root, home, &name);
-    let dest = dest_dir.join("SKILL.md");
-
-    // Reached through one of skx's own links, the "source" is the installed
-    // copy. There is nothing to install, and recording the link as where the
-    // skill came from would lose the real origin.
-    let real_source = skill_md_path.canonicalize()?;
-    if dest.canonicalize().is_ok_and(|to| to == real_source) {
-        bail!("{source} is already skx's installed copy of {name}; nothing to add");
-    }
-
-    let installed = skx_core::load_skill(&dest).ok();
-    let targets = choose_targets(&skill, installed.as_ref(), &agents);
-    let rendered = if targets == skill.frontmatter.targets {
-        None
-    } else {
-        if agents.is_empty() {
-            let kept: Vec<&str> = targets.keys().map(String::as_str).collect();
-            say!("Kept the installed copy's targets: {}", kept.join(", "));
-        }
-        skill.frontmatter.targets = targets;
-        Some(skx_core::render_skill(&skill)?)
-    };
-
-    // Given a file rather than a directory, only trust its surroundings to
-    // be the skill if the directory is named for it, as the spec requires.
-    let is_skill_dir = source_path.is_dir()
-        || real_source
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|dir| dir == name.as_str());
-    let contents = if is_skill_dir {
-        Contents::WholeDirectory
-    } else {
-        Contents::SpecDirectories
-    };
-    let copied = skx_core::install_skill(&skill_md_path, rendered.as_deref(), &dest_dir, contents)?;
-    if !copied.bundled.is_empty() {
-        say!("Bundled: {}", copied.bundled.join(", "));
-    }
-    for link in &copied.skipped_links {
-        eprintln!(
-            "  skipped {} — a link that leads outside the skill, loops, or is broken",
-            link.display()
-        );
-    }
-
-    let version = skill.frontmatter.effective_version().to_string();
-    let path = manifest_path(root);
-    let mut manifest = Manifest::load(&path)?;
-    manifest.upsert(ManifestEntry {
-        name: name.clone(),
-        source: source.to_string(),
+    let target = Destination {
+        root,
+        home,
         scope,
-        version: version.clone(),
-    });
-    manifest.save(&path)?;
+        agents,
+    };
 
-    say!(
-        "Added {name} v{version} ({scope:?} scope) → {}",
-        dest.display()
-    );
-    for unknown in unknown_targets(&skill.frontmatter, KNOWN_TARGET_IDS) {
-        eprintln!(
-            "warning: {name} declares an unknown target {unknown:?}; known targets are {}",
-            KNOWN_TARGET_IDS.join(", ")
+    let Some(remote) = RemoteSource::parse(&request.source) else {
+        if request.reference.is_some() {
+            bail!(
+                "--ref only applies to a Git repository, and {} is a path",
+                request.source
+            );
+        }
+        let base = Path::new(&request.source);
+        for skill_md in choose_skills(base, request)? {
+            // The path as given, unless it led to something inside it.
+            let source = match skill_md.parent() {
+                Some(dir) if base.is_dir() && dir != base => dir.display().to_string(),
+                _ => request.source.clone(),
+            };
+            target.check_replaceable(&skill_md, &source, false)?;
+            target.install(&skill_md, source, None)?;
+        }
+        return Ok(true);
+    };
+
+    let mut remote = remote?;
+    if let Some(reference) = &request.reference {
+        if let Some(linked) = remote.reference {
+            bail!("that link already names {linked:?}, so --ref {reference:?} is ambiguous");
+        }
+        remote = remote.with_reference(reference)?;
+    }
+    eprintln!("Fetching {} …", remote.url);
+    let temp = tempfile::tempdir().context("could not create a temporary directory")?;
+    // Resolved, so that what's inside can be compared with it.
+    let checkout = temp.path().canonicalize()?;
+    // Unresolved here: Windows resolves to a `\\?\` path, which git rejects.
+    let commit = remote.fetch(temp.path())?;
+
+    let base = match &remote.path {
+        Some(path) => checkout.join(path),
+        None => checkout.clone(),
+    };
+    if !base
+        .canonicalize()
+        .is_ok_and(|real| real.starts_with(&checkout))
+    {
+        bail!(
+            "{} has no {} at {}",
+            remote.url,
+            remote.path.unwrap_or_default().display(),
+            &commit[..7]
         );
     }
-    if reaches_no_agent(&skill) {
-        say!(
-            "It declares no agent to compile for, so `skx sync` won't write it anywhere yet. \
-             Choose with `skx add {source} --agent claude_code` (or {}).",
-            KNOWN_TARGET_IDS
-                .iter()
-                .filter(|id| **id != "claude_code")
-                .copied()
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    } else {
-        say!("Run `skx sync` to compile it into your agent configs.");
+    let chosen = choose_skills(&base, request).map_err(|error| {
+        // The checkout is gone by the time anyone reads this.
+        let text = format!("{error:#}");
+        anyhow!(text.replace(&*checkout.to_string_lossy(), &remote.url))
+    })?;
+    // All of them first, so a refusal doesn't leave half installed.
+    for skill_md in &chosen {
+        if !skill_md.canonicalize()?.starts_with(&checkout) {
+            bail!(
+                "{} links out of its repository; not following it",
+                remote.url
+            );
+        }
+        target.check_replaceable(skill_md, &remote.url, true)?;
+    }
+    for skill_md in chosen {
+        let dir = skill_md.parent().unwrap_or(&checkout);
+        let path = slashed(dir.strip_prefix(&checkout).unwrap_or(dir));
+        let origin = GitOrigin {
+            commit: commit.clone(),
+            reference: remote.reference.clone(),
+            path: (!path.is_empty()).then_some(path),
+        };
+        target.install(&skill_md, remote.url.clone(), Some(origin))?;
     }
     Ok(true)
+}
+
+fn slashed(path: &Path) -> String {
+    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
+}
+
+/// The `SKILL.md` files `request` means, among those under `base`.
+///
+/// Never guesses: a source with several skills has to be told which, since
+/// each one is instructions an agent will follow.
+fn choose_skills(base: &Path, request: &AddRequest) -> Result<Vec<PathBuf>> {
+    let selecting = request.all || !request.skills.is_empty();
+    if base.is_file() {
+        if selecting {
+            bail!("--skill and --all need a directory or repository, not a file");
+        }
+        return Ok(vec![base.to_path_buf()]);
+    }
+    let own = base.join("SKILL.md");
+    if !selecting && own.is_file() {
+        return Ok(vec![own]);
+    }
+    if !base.is_dir() {
+        bail!("no SKILL.md found at {}", base.display());
+    }
+
+    let mut paths = skx_core::discover_skills(base)?;
+    paths.retain(|path| !path.iter().any(|part| part == ".git"));
+    // A skill's own files may include others, as examples or templates.
+    let dirs: Vec<PathBuf> = paths
+        .iter()
+        .filter_map(|path| path.parent())
+        .filter(|dir| *dir != base)
+        .map(Path::to_path_buf)
+        .collect();
+    paths.retain(|path| {
+        let above = path.parent().and_then(Path::parent);
+        !above.is_some_and(|above| above.ancestors().any(|dir| dirs.iter().any(|d| d == dir)))
+    });
+    // Repositories often keep copies of a skill for particular agents, under
+    // `.claude/` or a plugin. This puts the one meant for people first.
+    paths.sort_by_key(|path| {
+        let relative = path.strip_prefix(base).unwrap_or(path);
+        let hidden = relative
+            .iter()
+            .any(|part| part.to_string_lossy().starts_with('.'));
+        (
+            hidden,
+            relative.components().count(),
+            relative.to_path_buf(),
+        )
+    });
+    let mut found: BTreeMap<String, Vec<(PathBuf, Skill)>> = BTreeMap::new();
+    let mut unreadable = Vec::new();
+    for path in paths {
+        match skx_core::load_skill(&path) {
+            Ok(skill) => found
+                .entry(skill.frontmatter.name.to_string())
+                .or_default()
+                .push((path, skill)),
+            Err(e) => {
+                let shown = path
+                    .strip_prefix(base)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                let error = e.to_string().replace(&path.display().to_string(), &shown);
+                unreadable.push(printable(&error));
+            }
+        }
+    }
+    for error in &unreadable {
+        eprintln!("  skipped: {error}");
+    }
+    if found.is_empty() {
+        bail!("no usable SKILL.md found in {}", base.display());
+    }
+
+    let listed = |found: &BTreeMap<String, Vec<(PathBuf, Skill)>>| {
+        let lines: Vec<String> = found
+            .iter()
+            .map(|(name, copies)| {
+                let about = printable(&copies[0].1.frontmatter.description);
+                let short: String = about.chars().take(80).collect();
+                let more = if short.len() < about.len() { "…" } else { "" };
+                format!("  {name} — {short}{more}")
+            })
+            .collect();
+        lines.join("\n")
+    };
+    let names: Vec<String> = if request.all {
+        found.keys().cloned().collect()
+    } else if !request.skills.is_empty() {
+        request.skills.clone()
+    } else if found.len() == 1 {
+        found.keys().cloned().collect()
+    } else {
+        bail!(
+            "{} has {} skills. Choose with `--skill <name>`, or install them all with \
+             `--all`:\n{}",
+            base.display(),
+            found.len(),
+            listed(&found)
+        );
+    };
+
+    let mut chosen = Vec::new();
+    for name in names {
+        let Some(copies) = found.get(&name) else {
+            bail!("no skill named {name:?} there. It has:\n{}", listed(&found));
+        };
+        let (first, skill) = &copies[0];
+        if copies
+            .iter()
+            .any(|(_, other)| other.frontmatter != skill.frontmatter || other.body != skill.body)
+        {
+            let places: Vec<String> = copies
+                .iter()
+                .map(|(path, _)| format!("  {}", printable(&path.display().to_string())))
+                .collect();
+            bail!(
+                "there are different skills named {name:?}. Give the path or link of the one \
+                 you want:\n{}",
+                places.join("\n")
+            );
+        }
+        if !chosen.contains(first) {
+            chosen.push(first.clone());
+        }
+    }
+    Ok(chosen)
+}
+
+/// Every file under `dir` with a hash of its content.
+fn fingerprint(dir: &Path) -> BTreeMap<String, String> {
+    fn walk(dir: &Path, base: &Path, into: &mut BTreeMap<String, String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                walk(&path, base, into);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                let name = slashed(path.strip_prefix(base).unwrap_or(&path));
+                into.insert(name, skx_core::hash_content(&bytes));
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    walk(dir, dir, &mut files);
+    files
+}
+
+/// Says which files an update changed. Agents a skill is linked into read
+/// the new version straight away, so this is the moment to look.
+fn report_changes(name: &str, before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) {
+    let mut lines = Vec::new();
+    for (file, hash) in after {
+        match before.get(file) {
+            None => lines.push(format!("  added {}", printable(file))),
+            Some(old) if old != hash => lines.push(format!("  changed {}", printable(file))),
+            Some(_) => {}
+        }
+    }
+    for file in before.keys().filter(|file| !after.contains_key(*file)) {
+        lines.push(format!("  removed {}", printable(file)));
+    }
+    if lines.is_empty() {
+        say!("{name} was already up to date.");
+    } else {
+        say!("Replaced the installed {name}:\n{}", lines.join("\n"));
+    }
+}
+
+/// Where `skx add` installs to, and for which agents.
+struct Destination<'a> {
+    root: &'a Path,
+    home: &'a Path,
+    scope: Scope,
+    agents: Vec<&'static str>,
+}
+
+impl Destination<'_> {
+    /// Refuses to swap a skill for one of the same name from elsewhere when
+    /// a repository is involved. Names aren't owned by anyone, and agents
+    /// already trust the installed one.
+    fn check_replaceable(&self, skill_md: &Path, source: &str, from_git: bool) -> Result<()> {
+        let skill = skx_core::load_skill(skill_md)?;
+        let name = skill.frontmatter.name.as_str();
+        let manifest = Manifest::load(&manifest_path(self.root))?;
+        let same = |a: &str, b: &str| {
+            let tidy = |url: &str| {
+                url.trim_end_matches('/')
+                    .trim_end_matches(".git")
+                    .to_string()
+            };
+            tidy(a) == tidy(b)
+        };
+        if let Some(entry) = manifest.get(name)
+            && (from_git || entry.git.is_some())
+            && !same(&entry.source, source)
+        {
+            bail!(
+                "{name} is already installed from {}. To replace it, run `skx remove {name}` first.",
+                entry.source
+            );
+        }
+        Ok(())
+    }
+
+    fn install(&self, skill_md: &Path, source: String, git: Option<GitOrigin>) -> Result<()> {
+        let mut skill = skx_core::load_skill(skill_md)
+            .with_context(|| format!("no usable SKILL.md found at {}", skill_md.display()))?;
+        let name = skill.frontmatter.name.to_string();
+        let scope = self.scope;
+        let dest_dir = skx_core::skill_dir(scope, self.root, self.home, &name);
+        let dest = dest_dir.join("SKILL.md");
+
+        // Reached through one of skx's own links, the "source" is the
+        // installed copy. There is nothing to install, and recording the link
+        // as where the skill came from would lose the real origin.
+        let real_source = skill_md.canonicalize()?;
+        if dest.canonicalize().is_ok_and(|to| to == real_source) {
+            bail!("{source} is already skx's installed copy of {name}; nothing to add");
+        }
+
+        let installed = skx_core::load_skill(&dest).ok();
+        let before = fingerprint(&dest_dir);
+        let targets = choose_targets(&skill, installed.as_ref(), &self.agents);
+        let rendered = if targets == skill.frontmatter.targets {
+            None
+        } else {
+            if self.agents.is_empty() {
+                let kept: Vec<&str> = targets.keys().map(String::as_str).collect();
+                say!("Kept the installed copy's targets: {}", kept.join(", "));
+            }
+            skill.frontmatter.targets = targets;
+            Some(skx_core::render_skill(&skill)?)
+        };
+
+        // Given a file rather than a directory, only trust its surroundings
+        // to be the skill if the directory is named for it, as the spec
+        // requires.
+        let is_skill_dir = git.is_some()
+            || !Path::new(&source).is_file()
+            || real_source
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|dir| dir == name.as_str());
+        let contents = if is_skill_dir {
+            Contents::WholeDirectory
+        } else {
+            Contents::SpecDirectories
+        };
+        let copied = skx_core::install_skill(skill_md, rendered.as_deref(), &dest_dir, contents)?;
+        if !copied.bundled.is_empty() {
+            say!("Bundled: {}", printable(&copied.bundled.join(", ")));
+        }
+        for link in &copied.skipped_links {
+            eprintln!(
+                "  skipped {} — a link that leads outside the skill, loops, or is broken",
+                printable(&link.display().to_string())
+            );
+        }
+
+        let version = skill.frontmatter.effective_version().to_string();
+        let path = manifest_path(self.root);
+        let mut manifest = Manifest::load(&path)?;
+        manifest.upsert(ManifestEntry {
+            name: name.clone(),
+            source: source.clone(),
+            scope,
+            version: version.clone(),
+            git: git.clone(),
+        });
+        manifest.save(&path)?;
+
+        let at = git
+            .as_ref()
+            .map(|git| format!(" at commit {}", &git.commit[..7]))
+            .unwrap_or_default();
+        say!(
+            "Added {name} v{}{at} ({scope:?} scope) → {}",
+            printable(&version),
+            dest.display()
+        );
+        if git.is_some() {
+            if installed.is_some() {
+                report_changes(&name, &before, &fingerprint(&dest_dir));
+            }
+            let servers: Vec<String> = skill
+                .frontmatter
+                .mcp_servers()
+                .map(|server| {
+                    let command = [&[server.command.clone()][..], &server.args].concat();
+                    let env: String = server
+                        .env
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value} "))
+                        .collect();
+                    format!("  {}: {env}{}", server.name, command.join(" "))
+                })
+                .map(|line| printable(&line))
+                .collect();
+            if !servers.is_empty() {
+                say!(
+                    "It sets up MCP servers, which run these commands on your machine:\n{}",
+                    servers.join("\n")
+                );
+            }
+        }
+        for unknown in unknown_targets(&skill.frontmatter, KNOWN_TARGET_IDS) {
+            eprintln!(
+                "warning: {name} declares an unknown target {unknown:?}; known targets are {}",
+                KNOWN_TARGET_IDS.join(", ")
+            );
+        }
+        if reaches_no_agent(&skill) {
+            say!(
+                "It declares no agent to compile for, so `skx sync` won't write it anywhere \
+                 yet. Add it again with `--agent claude_code` (or {}).",
+                KNOWN_TARGET_IDS
+                    .iter()
+                    .filter(|id| **id != "claude_code")
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        } else if git.is_some() {
+            say!(
+                "Agents follow what a skill says, so read it first. Then run `skx sync` to \
+                 compile it into your agent configs."
+            );
+        } else {
+            say!("Run `skx sync` to compile it into your agent configs.");
+        }
+        Ok(())
+    }
 }
 
 fn unreachable<'a>(skills: impl Iterator<Item = &'a Skill>) -> Vec<&'a str> {
@@ -298,6 +632,7 @@ pub fn list(root: &Path, json: bool) -> Outcome {
                     "version": entry.version,
                     "scope": scope_json(entry.scope),
                     "source": entry.source,
+                    "git": entry.git,
                 })
             })
             .collect();
@@ -310,11 +645,16 @@ pub fn list(root: &Path, json: bool) -> Outcome {
     }
     for entry in &manifest.skills {
         say!(
-            "{} v{} ({:?}) — {}",
+            "{} v{} ({:?}) — {}{}",
             entry.name,
-            entry.version,
+            printable(&entry.version),
             entry.scope,
-            entry.source
+            entry.source,
+            entry
+                .git
+                .as_ref()
+                .map(|git| format!(" at {}", git.commit.get(..7).unwrap_or(&git.commit)))
+                .unwrap_or_default()
         );
     }
     Ok(true)

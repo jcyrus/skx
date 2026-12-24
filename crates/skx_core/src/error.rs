@@ -41,6 +41,12 @@ pub enum SkillError {
     #[error("invalid skill name {name:?}: {reason}")]
     InvalidName { name: String, reason: String },
 
+    #[error("can't install from {source_text:?}: {reason}")]
+    InvalidSource { source_text: String, reason: String },
+
+    #[error("could not fetch {url}: {message}")]
+    Git { url: String, message: String },
+
     #[error("failed to parse state file {path}: {source}")]
     InvalidState {
         path: PathBuf,
